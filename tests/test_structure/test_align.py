@@ -96,6 +96,15 @@ def test_alignment_best_guess_can_be_disabled():
     assert not check.best_guess
 
 
+def test_best_guess_constructs_a_missing_boundary_call():
+    missing = Answer("Q2", None, Status.UNDERPOWERED, (), (), "No pileup call.")
+    check = check_junction(missing, "5", profile(0, 800, {"A": 800}), InferenceConfig())
+    assert check.best_guess
+    assert check.answer.status is Status.INTERVAL
+    assert check.answer.value.technical_length == 3
+    assert check.answer.value.blocks == (("barcode", 3),)
+
+
 def test_incompatible_nonzero_pileup_block_remains_conflicting():
     pileup = JunctionCall("read_start", 2, (("barcode", 2),), 0, (), {})
     check = check_junction(

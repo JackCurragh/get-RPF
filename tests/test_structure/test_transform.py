@@ -114,6 +114,26 @@ def test_alignment_preparation_keeps_read_when_adapter_is_unmatched(tmp_path):
     assert summary.requires_local_alignment
 
 
+def test_failed_per_read_fixed_blocks_remain_unresolved():
+    insert = Block(
+        "insert", "read_start", (20, 40), None, False, False, Status.RESOLVED
+    )
+    adapter = Block(
+        "adapter", "anchor", (12, 12), "AGATCGGAAGAG", False, True, Status.RESOLVED
+    )
+    prefix = Block("fixed", "read_start", (2, 2), "AC", False, True, Status.RESOLVED)
+    suffix = Block("fixed", "anchor", (2, 2), "AC", False, True, Status.RESOLVED)
+    architecture = Architecture(
+        (prefix, insert, suffix, adapter), "inferred", Status.RESOLVED, "monosome_20_40"
+    )
+    read = "GT" + "C" * 28 + "GT" + adapter.sequence
+    result = Transform(architecture).prepare(
+        read, "I" * len(read), five_prime_resolved=True, three_prime_resolved=True
+    )
+    assert result.sequence == read[:-12]
+    assert result.endpoint_5p == result.endpoint_3p == "unresolved"
+
+
 def test_prepare_for_alignment_cli_emits_and_accounts_unresolved_reads(tmp_path):
     fastq = tmp_path / "unresolved.fastq"
     reads = ["ACGT" * 7 + "AC", "TGCA" * 7 + "TG"]

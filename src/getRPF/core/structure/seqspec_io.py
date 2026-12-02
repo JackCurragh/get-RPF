@@ -124,6 +124,36 @@ def write_seqspec(
 def read_seqspec(path: Path) -> Tuple[Architecture, Optional[Dict[str, Any]]]:
     """The architecture, and the transform decision if infer-structure wrote one."""
     spec = load_yaml(path.read_text())
+    if any(
+        len(
+            set(
+                ([region["sequence"]] if region.get("sequence") else [])
+                + list(region.get("sequences") or [])
+            )
+        )
+        > 1
+        for region in _flatten(
+            spec.get("sequence_spec") or spec.get("library_spec") or []
+        )
+    ):
+        raise ValueError(
+            "this seqspec contains sequence alternatives; use --architecture "
+            "with --prepare-for-alignment to retain every alternative"
+        )
+    for region in _flatten(spec.get("sequence_spec") or spec.get("library_spec") or []):
+        kind = str(region.get("region_type", "")).lower()
+        meta = region.get("getrpf") or {}
+        if (
+            kind not in ("cdna", "rpf")
+            and not kind.startswith("poly_")
+            and meta.get("remove") is not False
+            and region.get("min_len", 0)
+            != region.get("max_len", region.get("min_len", 0))
+        ):
+            raise ValueError(
+                "this seqspec contains a variable technical span; use "
+                "--architecture with --prepare-for-alignment to preserve its uncertainty"
+            )
     meta = spec.get("getrpf") or {}
     return from_seqspec(spec), meta.get("transform")
 
@@ -200,6 +230,8 @@ def _block(region: Dict[str, Any], frame: str, is_insert: bool) -> Block:
     if region_type == "barcode":
         return Block("barcode", edge, (low, high), sequence, False, True, resolved)
     if region_type == "adapter":
+        if frame == "read_start":
+            return Block("fixed", edge, (low, high), sequence, False, True, resolved)
         return Block("adapter", "anchor", (low, high), sequence, False, True, resolved)
     if region_type.startswith("poly_"):
         base = region_type[len("poly_") :].upper()

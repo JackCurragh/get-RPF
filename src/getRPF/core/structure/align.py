@@ -362,7 +362,11 @@ def check_junction(
     # Only a missed technical block puts the structure in doubt. A junction
     # base stays in the insert whichever method is right, so a disagreement
     # about it flags the transform instead of withholding it (spec §7.2).
-    if best_guess and call is not None and longer_mode is not None:
+    if best_guess and longer_mode is not None:
+        if call is None:
+            call = JunctionCall(
+                "read_start" if end == "5" else "anchor", 0, (), 0, (), {}
+            )
         call = replace(
             call,
             technical_length=call.technical_length + longer_mode,

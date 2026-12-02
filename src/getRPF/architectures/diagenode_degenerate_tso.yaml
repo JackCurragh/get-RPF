@@ -1,0 +1,44 @@
+seqspec_version: 0.3.0
+assay_id: diagenode_degenerate_tso
+name: Diagenode published degenerate template-switch construct
+modalities: [rna]
+getrpf_protocol:
+  automatic: true
+  inference_prefix_only: true
+  evidence_tier: published
+  source_url: https://patents.google.com/patent/EP3798319A1/en
+  supporting_source_url: https://pmc.ncbi.nlm.nih.gov/articles/PMC10833567/
+  read_orientation: as_sequenced
+  reviewed: '2026-12-02'
+  scope: Published NNNNBBNNNBBB plus NGGG construct; requires independent adapter,
+    tail and position-by-position corroboration. Not a universal D-Plex layout.
+  notes: Patent claims 4 and 7 specify the degenerate linker and NGGG switch motif.
+    B excludes A. The final N is adjacent to the named 12-base UMI; the observable
+    random span is 13 bases. TruSeq and poly(A) are independent sample evidence.
+sequence_spec:
+- region_id: degenerate_umi_and_switch_n
+  region_type: umi
+  sequence_type: random
+  sequence: NNNNBBNNNBBBN
+  min_len: 13
+  max_len: 13
+- region_id: template_switch_ggg
+  region_type: linker
+  sequence_type: fixed
+  sequence: GGG
+  min_len: 3
+  max_len: 3
+- region_id: insert
+  region_type: cdna
+  min_len: 0
+  max_len: 1000
+- region_id: poly_a_tail
+  region_type: poly_a
+  sequence: A
+  min_len: 1
+  max_len: 256
+- region_id: truseq
+  region_type: adapter
+  sequence: AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC
+  min_len: 34
+  max_len: 34

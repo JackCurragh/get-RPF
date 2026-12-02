@@ -1,6 +1,8 @@
 # getRPF trimming and alignment preparation
 
-**Status** Draft for implementation, 23 November 2026
+**Status** Implemented and extended in the 0.6.1 source candidate, 2 December 2026.
+See [the current production contract](production_trimming_0.6.1.md) for
+per-length alignment fallback and the verification requirements before deployment.
 
 Produce enough correctly positioned ribosome footprints for reproducible profiles. getRPF applies terminal cuts supported by the sequence evidence, then sends the resulting reads to the main alignment. The pipeline uses annotated CDS phase, read depth, and length-specific offsets to decide which alignments contribute to profiles.
 

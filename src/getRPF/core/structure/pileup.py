@@ -99,6 +99,7 @@ def infer_junctions(
     anchors: Optional[Sequence[Optional[int]]] = None,
     config: Optional[InferenceConfig] = None,
     window: Optional[int] = None,
+    prefix_patterns: Sequence[Tuple[str, str]] = (),
 ) -> JunctionInference:
     """Answer Q2 and Q3 from the reads alone.
 
@@ -117,7 +118,7 @@ def infer_junctions(
     anchor_sample = anchor_regions[: config.few_values_sample]
 
     first = _pileup_dual(start_regions, anchor_regions, config, 0, 0)
-    q2 = call_junction(first.read_start, first, start_sample, config)
+    q2 = call_junction(first.read_start, first, start_sample, config, prefix_patterns)
     q3 = call_junction(first.anchor, first, anchor_sample, config)
     trim5, trim3 = _technical_length(q2), _technical_length(q3)
     if not (trim5 or trim3):
@@ -125,7 +126,7 @@ def infer_junctions(
 
     final = _pileup_dual(start_regions, anchor_regions, config, trim5, trim3)
     return JunctionInference(
-        call_junction(final.read_start, final, start_sample, config),
+        call_junction(final.read_start, final, start_sample, config, prefix_patterns),
         call_junction(final.anchor, final, anchor_sample, config),
         final,
         first,
@@ -150,6 +151,7 @@ def call_junction(
     pileup: Pileup,
     sample: Sequence[str],
     config: InferenceConfig,
+    prefix_patterns: Sequence[Tuple[str, str]] = (),
 ) -> Answer:
     """Turn one frame's profile into a Q2 (read start) or Q3 (anchor) answer."""
     frame = profile.frame
@@ -211,8 +213,32 @@ def call_junction(
             f"{where}; not called.",
         )
 
-    technical = [i for i, cls in enumerate(classes) if cls in ("random", "fixed")]
-    tech_len = technical[-1] + 1 if technical else 0
+    supported = _supported_degenerate_prefixes(profile, prefix_patterns, config)
+    if supported:
+        pattern, source = supported[0]
+        classes[: len(pattern)] = [
+            "fixed" if base in BASES else "random" for base in pattern
+        ]
+        evidence.append(
+            Evidence(
+                "protocol",
+                "corroborated_degenerate_prefix",
+                pattern,
+                min(p.scored for p in profile.positions[: len(pattern)]),
+                note="every position supports its source alphabet; entropy relative "
+                "to alphabet size and agreement relative to library composition; "
+                + source,
+            )
+        )
+
+    # A later technical-looking position cannot license removal of an
+    # uncertain or biological position before it. Only the contiguous span
+    # supported from this frame's edge is removable.
+    tech_len = 0
+    for cls in classes:
+        if cls not in ("random", "fixed"):
+            break
+        tech_len += 1
     first_bio = next(
         (i for i in range(tech_len, len(classes)) if classes[i] == "biology"), None
     )
@@ -278,7 +304,20 @@ def call_junction(
         )
 
     inside_bio = [i + 1 for i in range(tech_len) if classes[i] == "biology"]
-    if inside_bio:
+    separated_technical = [
+        i + 1 for i in range(tech_len, first_bio) if classes[i] in ("random", "fixed")
+    ]
+    if separated_technical:
+        evidence.append(
+            Evidence(
+                "pileup",
+                "retained_technical_after_unsupported_gap",
+                separated_technical,
+                frame_grouped,
+                note="removal stops at the first unsupported position",
+            )
+        )
+    if inside_bio or separated_technical:
         status = Status.AMBIGUOUS
     elif zone:
         status = Status.INTERVAL
@@ -329,8 +368,17 @@ def _pileup_dual(
     trim5: int,
     trim3: int,
 ) -> Pileup:
-    start_groups, start_grouped = _group(start_regions, config)
     anchor_groups, anchor_grouped = _group(anchor_regions, config)
+    # Unlocated reads may still contain adapter sequence. Grouping them on
+    # that shared technical motif mixes unrelated inserts and suppresses
+    # biological agreement even at the read start. Prefer the bounded,
+    # anchored cohort when it supplies enough independent groups. Without
+    # that evidence, the start frame can still use reads lacking an anchor.
+    if len(anchor_groups) >= config.min_groups:
+        start_regions = anchor_regions
+        start_groups, start_grouped = anchor_groups, anchor_grouped
+    else:
+        start_groups, start_grouped = _group(start_regions, config)
     start_pile = _pileup(start_regions, start_groups, start_grouped, config, trim5, 0)
     anchor_pile = _pileup(
         anchor_regions, anchor_groups, anchor_grouped, config, 0, trim3
@@ -518,6 +566,59 @@ def _classify(stats: PositionStats, config: InferenceConfig) -> str:
     if stats.agreement <= config.agree_random:
         return "random" if stats.entropy >= config.random_min_entropy else "skewed"
     return "intermediate"
+
+
+def _supported_degenerate_prefixes(
+    profile: FrameProfile,
+    patterns: Sequence[Tuple[str, str]],
+    config: InferenceConfig,
+) -> List[Tuple[str, str]]:
+    """Corroborate a published alphabet at every position, without bridging gaps.
+
+    A three-letter barcode cannot reach two bits of entropy. Compare with
+    its declared alphabet's maximum, retaining the ordinary entropy fraction.
+    A biased independent base also agrees with a modal consensus more often
+    than 0.25: retain the ordinary excess-agreement allowance above its
+    library-modal background. Neither adjustment applies without a complete
+    source-backed positional signature and independently established anchors.
+    """
+    from .protocols import _IUPAC
+
+    if profile.frame != "read_start":
+        return []
+    supported = []
+    for pattern, source in patterns:
+        if len(pattern) > len(profile.positions) or not pattern:
+            continue
+        if not any(base not in "ACGTN" for base in pattern):
+            continue
+        valid = True
+        for base, stats in zip(pattern, profile.positions):
+            allowed = _IUPAC[base]
+            coverage = sum(stats.composition[b] for b in allowed)
+            if stats.agreement is None or coverage < config.fixed_base_fraction:
+                valid = False
+                break
+            if len(allowed) == 1:
+                continue
+            entropy = -sum(
+                (stats.composition[b] / coverage)
+                * math.log2(stats.composition[b] / coverage)
+                for b in allowed
+                if stats.composition[b]
+            )
+            background = max(stats.composition[b] for b in allowed)
+            if (
+                stats.agreement >= config.agree_bio
+                or entropy / math.log2(len(allowed)) < config.random_min_entropy / 2
+                or stats.agreement - background > config.agree_random - CHANCE_AGREEMENT
+            ):
+                valid = False
+                break
+        if valid:
+            supported.append((pattern, source))
+    # Competing source signatures do not select each other's boundaries.
+    return supported if len({p for p, _ in supported}) == 1 else []
 
 
 def _technical_blocks(

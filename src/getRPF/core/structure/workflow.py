@@ -18,7 +18,7 @@ import subprocess
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from ..processors.collapsed import TwoStageCollapser
 from .anchors import locate
@@ -34,6 +34,8 @@ from .report import _plain, write_report
 from .transform import (
     ExtractionSummary,
     PreparationSummary,
+    Prepared,
+    Transform,
     extract_reads,
     prepare_reads,
     validate_extraction,
@@ -96,16 +98,24 @@ def infer_and_extract(
     max_reads: Optional[int] = None,
     prepare_for_alignment: bool = False,
     trim_recipe: Optional[Dict[str, Any]] = None,
+    seqspec_dir: Optional[Path] = None,
+    architecture_path: Optional[Path] = None,
+    alignment_recovery: bool = True,
 ) -> StructureExtraction:
+    from .protocols import load_protocols
+
+    protocols = load_protocols(seqspec_dir, architecture_path)
+    catalogue = protocols.adapter_catalogue() if seqspec_dir is not None else None
     headers, sequences, _ = read_fastq(input_file, config.sample_reads)
     if not sequences:
         raise ValueError(f"no reads in {input_file}")
-    result = infer_structure(sequences, headers, config)
+    result = infer_structure(sequences, headers, config, catalogue=catalogue)
     sampling = {
         "initial": {"size": len(sequences), "method": "prefix", "seed": None},
         "retry": None,
     }
-    if _pending_decision(result):
+    diagnostic_sequences = sequences
+    if _pending_decision(result) and architecture_path is None:
         retry_seed = 1729
         retry_headers, retry_reads = reservoir_fastq_sample(
             input_file, config.sample_reads, retry_seed
@@ -116,8 +126,11 @@ def infer_and_extract(
             "seed": retry_seed,
         }
         if retry_reads:
-            retry = infer_structure(retry_reads, retry_headers, config)
+            retry = infer_structure(
+                retry_reads, retry_headers, config, catalogue=catalogue
+            )
             result = _merge_retry(result, retry, config)
+            diagnostic_sequences = retry_reads
     if (
         not prepare_for_alignment
         and star_index is not None
@@ -134,6 +147,8 @@ def infer_and_extract(
     architecture = result.architecture
     preparation: Optional[PreparationSummary] = None
     if prepare_for_alignment:
+        from .trim_plan import build_trim_plan
+
         if max_reads is not None:
             raise ValueError("alignment preparation requires a complete FASTQ parse")
         recipe_decisions: Dict[str, Any] = {}
@@ -245,6 +260,108 @@ def infer_and_extract(
                     prep_architecture = _limit_recipe_span(
                         prep_architecture, answer.question, requested
                     )
+        selection = protocols.assess(diagnostic_sequences, config, inferred=result)
+        pretrimmed = (trim_recipe or {}).get("input_state") == "pretrimmed"
+        resolved5 = (
+            result.q2.status in (Status.RESOLVED, Status.INTERVAL)
+            and result.q2.value is not None
+        )
+        resolved3 = (
+            result.q3.status in (Status.RESOLVED, Status.INTERVAL)
+            and result.q3.value is not None
+        ) or pretrimmed
+        base = _preparer(
+            result, prep_architecture, config, pretrimmed, resolved5, resolved3
+        )
+        by_length: Dict[int, list[str]] = {}
+        for read in diagnostic_sequences:
+            by_length.setdefault(len(read), []).append(read)
+        length_preparers: Dict[int, Callable[[str, str], Prepared]] = {}
+        if len(by_length) > 1 and result.observation.input_state != "trimmed":
+            for length, reads in by_length.items():
+                if len(reads) < config.alignment_length_min_support:
+                    continue
+                local = infer_structure(reads, config=config, catalogue=catalogue)
+                local_architecture = build_preparation_architecture(
+                    local, config, adapter_override
+                )
+                for field, answer in (
+                    ("5p_barcode_length", local.q2),
+                    ("3p_barcode_length", local.q3),
+                ):
+                    requested = (trim_recipe or {}).get(field)
+                    if requested is None:
+                        continue
+                    supported = getattr(answer.value, "technical_length", None)
+                    verified = supported is not None and requested <= supported
+                    recipe_decisions.setdefault(field, {}).setdefault(
+                        "per_input_length", {}
+                    )[str(length)] = {
+                        "supported_length": supported,
+                        "status": "verified" if verified else "declined",
+                        "requested": requested,
+                    }
+                    if verified and requested:
+                        local_architecture = _limit_recipe_span(
+                            local_architecture, answer.question, requested
+                        )
+                length_preparers[length] = _preparer(
+                    local,
+                    local_architecture,
+                    config,
+                    pretrimmed,
+                    local.q2.status in (Status.RESOLVED, Status.INTERVAL)
+                    and local.q2.value is not None,
+                    (
+                        local.q3.status in (Status.RESOLVED, Status.INTERVAL)
+                        and local.q3.value is not None
+                    )
+                    or pretrimmed,
+                )
+
+        def protocol_prepare(read: str, quality: str) -> Prepared:
+            matched = selection.prepare(read, quality)
+            if matched is not None:
+                # A verified recipe can deliberately retain part of a known
+                # block. Protocol selection must not silently undo that cap.
+                start, end = matched.cut_5p, len(read) - matched.cut_3p
+                requested5 = (trim_recipe or {}).get("5p_barcode_length")
+                requested3 = (trim_recipe or {}).get("3p_barcode_length")
+                if (
+                    requested5
+                    and recipe_decisions.get("5p_barcode_length", {}).get("status")
+                    == "verified"
+                ):
+                    start = min(start, requested5)
+                if (
+                    requested3
+                    and recipe_decisions.get("3p_barcode_length", {}).get("status")
+                    == "verified"
+                ):
+                    # Cap the pre-adapter technical span, not adapter removal.
+                    original = base(read, quality)
+                    end = max(end, len(read) - original.cut_3p)
+                return replace(
+                    matched,
+                    sequence=read[start:end],
+                    quality=quality[start:end],
+                    cut_5p=start,
+                    cut_3p=len(read) - end,
+                )
+            if len(by_length) > 1 and result.observation.input_state != "trimmed":
+                if len(read) in length_preparers:
+                    return length_preparers[len(read)](read, quality)
+                # Rare/unseen lengths do not inherit a cut learned elsewhere.
+                return Prepared(read, quality, 0, 0, "unresolved", "unresolved")
+            return base(read, quality)
+
+        plan = build_trim_plan(
+            diagnostic_sequences,
+            protocol_prepare,
+            config,
+            star_index,
+            alignment_recovery,
+        )
         prep_counts: Counter[str] = Counter()
         preparation = prepare_reads(
             input_file,
@@ -261,11 +378,13 @@ def infer_and_extract(
                 and result.q3.value is not None
             )
             or (trim_recipe or {}).get("input_state") == "pretrimmed",
+            prepare=plan.prepare,
         )
         summary = preparation
         target = prefix.with_name(f"{prefix.name}.collapsed.fa")
         if (
-            prep_counts
+            not audit
+            and prep_counts
             and TwoStageCollapser().write_collapsed_fasta(prep_counts, target)[
                 "output_path"
             ]
@@ -301,10 +420,75 @@ def infer_and_extract(
             "recipe": trim_recipe,
             "recipe_provenance": (trim_recipe or {}).get("source"),
             "recipe_decisions": recipe_decisions,
+            "protocols": selection.to_dict(),
+            "trim_plan": plan.to_dict(),
+            "alignment_recovery": plan.diagnostic,
         }
     report["sampling"] = sampling
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     return StructureExtraction(result, summary, report_path, reads_path)
+
+
+def _preparer(
+    result: StructureInference,
+    architecture: Architecture,
+    config: InferenceConfig,
+    pretrimmed: bool,
+    resolved5: bool,
+    resolved3: bool,
+) -> Callable[[str, str], Prepared]:
+    """Retain every supported adapter and arbitrate on coordinates, not names."""
+    primary = Transform(architecture, config)
+    call = result.q1.value
+    candidates = getattr(call, "candidates", ())
+    transforms = []
+    if len(candidates) > 1:
+        for candidate in candidates:
+            variant = replace(result, q1=replace(result.q1, value=candidate))
+            candidate_architecture = build_preparation_architecture(variant, config)
+            retained_blocks = tuple(
+                b for b in architecture.blocks if b.type not in ("adapter", "tail")
+            )
+            candidate_anchor = tuple(
+                b
+                for b in candidate_architecture.blocks
+                if b.type in ("adapter", "tail")
+            )
+            transforms.append(
+                Transform(
+                    replace(architecture, blocks=retained_blocks + candidate_anchor),
+                    config,
+                )
+            )
+
+    def prepare(read: str, quality: str) -> Prepared:
+        baseline = primary.prepare(read, quality, pretrimmed, resolved5, resolved3)
+        if not transforms:
+            return baseline
+        outcomes = [
+            t.prepare(read, quality, pretrimmed, resolved5, resolved3)
+            for t in transforms
+        ]
+        anchored = [
+            p
+            for p in outcomes
+            if p.endpoint_3p != "adapter_unmatched" and not p.rejection
+        ]
+        if not anchored:
+            return baseline
+        starts = {p.cut_5p for p in anchored}
+        ends = {len(read) - p.cut_3p for p in anchored}
+        start, end = min(starts), max(ends)
+        return Prepared(
+            read[start:end],
+            quality[start:end],
+            start,
+            len(read) - end,
+            anchored[0].endpoint_5p if len(starts) == 1 else "boundary_ambiguous",
+            anchored[0].endpoint_3p if len(ends) == 1 else "boundary_ambiguous",
+        )
+
+    return prepare
 
 
 def _pending_decision(result: StructureInference) -> bool:

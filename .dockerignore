@@ -1,0 +1,11 @@
+# The runtime needs source, not local FASTQs, environments or repository history.
+**
+!Dockerfile
+!pyproject.toml
+!pixi.lock
+!README.md
+!LICENSE
+!src/
+!src/**
+!scripts/
+!scripts/run_preparation_canary.py

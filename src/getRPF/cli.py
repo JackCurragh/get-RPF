@@ -210,6 +210,11 @@ def cli():
     "retaining reads whose ends remain unresolved",
 )
 @click.option(
+    "--alignment-recovery/--no-alignment-recovery",
+    default=True,
+    help="Use a bounded reference alignment for unresolved per-length cuts in preparation mode",
+)
+@click.option(
     "--trim-recipe",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="JSON file containing one normalized run trim recipe",
@@ -238,6 +243,7 @@ def extract(
     infer_structure_flag: bool = False,
     prepare_for_alignment: bool = False,
     trim_recipe: Optional[Path] = None,
+    alignment_recovery: bool = True,
 ):
     """Extract trimmed reads without applying the final RPF length gate.
 
@@ -249,7 +255,9 @@ def extract(
     transform.
     """
     if infer_structure_flag or prepare_for_alignment:
-        if architecture is not None:
+        if architecture is not None and (
+            infer_structure_flag or not prepare_for_alignment
+        ):
             raise click.ClickException(
                 "--architecture cannot be combined with inference"
             )
@@ -291,7 +299,12 @@ def extract(
                 max_reads=max_reads,
                 prepare_for_alignment=prepare_for_alignment,
                 trim_recipe=recipe,
+                seqspec_dir=seqspec_dir,
+                architecture_path=architecture,
+                alignment_recovery=alignment_recovery,
             )
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
         except EOFError as error:
             # Click would report this as a bare "Aborted!".
             raise click.ClickException(
@@ -1094,6 +1107,11 @@ def plot_softclips(
 @cli.command(name="infer-structure")
 @click.argument("input_file", type=click.Path(exists=True, path_type=Path))
 @click.option(
+    "--seqspec-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Additional complete read-layout hypotheses",
+)
+@click.option(
     "--output-dir",
     "-o",
     type=click.Path(path_type=Path),
@@ -1132,6 +1150,7 @@ def infer_structure_command(
     sample_id: Optional[str],
     star_index: Optional[Path],
     audit_report: Optional[Path],
+    seqspec_dir: Optional[Path] = None,
 ) -> None:
     """Infer the read structure of a FASTQ.
 
@@ -1146,6 +1165,7 @@ def infer_structure_command(
     from .core.structure.assemble import infer_structure
     from .core.structure.config import InferenceConfig
     from .core.structure.observe import read_fastq
+    from .core.structure.protocols import load_protocols
     from .core.structure.report import write_report
 
     headers, sequences, qualities = read_fastq(input_file, reads)
@@ -1161,12 +1181,22 @@ def infer_structure_command(
             json.dumps(audit_fixed_length_reads(sequences, qualities, config), indent=2)
             + "\n"
         )
-    result = infer_structure(sequences, headers, config)
+    try:
+        protocols = load_protocols(seqspec_dir)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    catalogue = protocols.adapter_catalogue() if seqspec_dir is not None else None
+    result = infer_structure(sequences, headers, config, catalogue=catalogue)
     if star_index is not None and result.architecture is not None:
         from .core.structure.align import apply_alignment_check
 
         result, _ = apply_alignment_check(result, sequences, star_index, config)
-    _, text_path = write_report(result, output_dir, sample)
+    json_path, text_path = write_report(result, output_dir, sample)
+    structure_report = json.loads(json_path.read_text())
+    structure_report["protocols"] = protocols.assess(
+        sequences, config, inferred=result
+    ).to_dict()
+    json_path.write_text(json.dumps(structure_report, indent=2) + "\n")
     click.echo(text_path.read_text(), nl=False)
     if not result.transform.emit:
         click.get_current_context().exit(3)

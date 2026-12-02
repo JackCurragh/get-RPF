@@ -1,41 +1,45 @@
-seqspec_version: "0.3.0"
-assay_id: "mcglincy_ingolia_2017"
-name: "McGlincy & Ingolia 2017 Protocol"
-description: "McGlincy & Ingolia (2017) protocol with 5nt UMI and 5nt Barcode (3' Linker). Includes 8 specific barcoded linkers."
-library_kit: "Ingolia Lab - Nature Protocols 2017"
-modalities: ["rna"]
+seqspec_version: 0.3.0
+assay_id: mcglincy_ingolia_2017
+name: 'McGlincy & Ingolia 2017: 2N + insert + 5N + barcoded linker'
+modalities:
+- rna
+getrpf_protocol:
+  automatic: true
+  evidence_tier: published
+  source_url: https://pmc.ncbi.nlm.nih.gov/articles/PMC5582988/
+  read_orientation: as_sequenced
+  reviewed: '2026-12-02'
+  scope: specified library chemistry; not every kit version
+  notes: 'Sections 4.2.2,4.2.3,5.11: two RT-primer bases occur at read start; five
+    linker random bases precede the sample barcode. Barcode is included in adapter
+    alternatives and must not be removed twice.'
 sequence_spec:
-  - region_id: rpf
-    region_type: cdna
-    sequence_type: joined
-    min_len: 26
-    max_len: 34
-    onlist: null
-  - region_id: umi
-    region_type: umi
-    sequence_type: random
-    min_len: 5
-    max_len: 5
-  - region_id: barcode
-    region_type: barcode
-    sequence_type: fixed
-    min_len: 5
-    max_len: 5
-  - region_id: adapter
-    region_type: adapter
-    # Listing all 8 barcoded linkers (Barcode + Constant Adapter)
-    # The 5nt UMI (NNNNN) precedes these.
-    sequence_type: list
-    sequences:
-      - ATCGTAGATCGGAAGAGCACACGTCTGAA
-      - AGCTAAGATCGGAAGAGCACACGTCTGAA
-      - CGTAAAGATCGGAAGAGCACACGTCTGAA
-      - CTAGAAGATCGGAAGAGCACACGTCTGAA
-      - GATCAAGATCGGAAGAGCACACGTCTGAA
-      - GCATAAGATCGGAAGAGCACACGTCTGAA
-      - TAGACAGATCGGAAGAGCACACGTCTGAA
-      - TCTAGAGATCGGAAGAGCACACGTCTGAA
-quality_markers:
-  umi_complexity_min: 0.8
-  rpf_start: 0
-  rpf_end: -1
+- region_id: rt_random
+  region_type: umi
+  sequence_type: random
+  min_len: 2
+  max_len: 2
+- region_id: insert
+  region_type: cdna
+  sequence_type: joined
+  min_len: 0
+  max_len: 1000
+- region_id: linker_random
+  region_type: umi
+  sequence_type: random
+  min_len: 5
+  max_len: 5
+- region_id: barcoded_adapter
+  region_type: adapter
+  sequence_type: fixed
+  sequences:
+  - ATCGTAGATCGGAAGAGCACACGTCTGAA
+  - AGCTAAGATCGGAAGAGCACACGTCTGAA
+  - CGTAAAGATCGGAAGAGCACACGTCTGAA
+  - CTAGAAGATCGGAAGAGCACACGTCTGAA
+  - GATCAAGATCGGAAGAGCACACGTCTGAA
+  - GCATAAGATCGGAAGAGCACACGTCTGAA
+  - TAGACAGATCGGAAGAGCACACGTCTGAA
+  - TCTAGAGATCGGAAGAGCACACGTCTGAA
+  min_len: 29
+  max_len: 29

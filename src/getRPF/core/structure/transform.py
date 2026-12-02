@@ -15,7 +15,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import IO, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from .anchors import _run_before, locate
 from .config import InferenceConfig
@@ -201,6 +201,7 @@ class Transform:
             stop = start + block.length[1]
             segment = read[start:stop]
             if len(segment) != block.length[1] or not self._fixed_ok(block, segment):
+                endpoint_5p = "unresolved"
                 break
             start = stop
             endpoint_5p = "supported_block"
@@ -219,9 +220,12 @@ class Transform:
                     or len(segment) != block.length[1]
                     or not self._fixed_ok(block, segment)
                 ):
+                    endpoint_3p = "unresolved"
                     break
                 end = begin
                 endpoint_3p = "supported_block"
+            if adapter_start is not None and self.tail:
+                endpoint_3p = "boundary_ambiguous"
 
         if start >= end:
             return Prepared(
@@ -338,6 +342,7 @@ class PreparationSummary:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "input_reads": self.input_reads,
+            "schema": "getrpf.preparation/2",
             "emitted_reads": self.emitted_reads,
             "endpoint_status": {
                 "5p": dict(sorted(self.endpoint_5p.items())),
@@ -360,18 +365,23 @@ def prepare_reads(
     pretrimmed: bool = False,
     five_prime_resolved: bool = False,
     three_prime_resolved: bool = False,
+    prepare: Optional[Callable[[str, str], Prepared]] = None,
 ) -> PreparationSummary:
     """Prepare the complete FASTQ, preserving reads with unresolved ends."""
     transform = Transform(architecture, config)
     summary = PreparationSummary()
     for _header, sequence, quality in iter_fastq(input_path):
         summary.input_reads += 1
-        prepared = transform.prepare(
-            sequence,
-            quality,
-            pretrimmed=pretrimmed,
-            five_prime_resolved=five_prime_resolved,
-            three_prime_resolved=three_prime_resolved,
+        prepared = (
+            prepare(sequence, quality)
+            if prepare is not None
+            else transform.prepare(
+                sequence,
+                quality,
+                pretrimmed=pretrimmed,
+                five_prime_resolved=five_prime_resolved,
+                three_prime_resolved=three_prime_resolved,
+            )
         )
         if prepared.rejection:
             summary.rejected[prepared.rejection] += 1
@@ -387,10 +397,20 @@ def prepare_reads(
             prepared.endpoint_3p == "adapter_unmatched"
         )
         summary.requires_local_alignment |= (
-            prepared.endpoint_5p == "unresolved"
-            or prepared.endpoint_3p in ("unresolved", "adapter_unmatched")
-            or not five_prime_resolved
-            or not three_prime_resolved
+            prepared.endpoint_5p
+            in ("unresolved", "boundary_ambiguous", "retained", "alignment_guess")
+            or prepared.endpoint_3p
+            in (
+                "unresolved",
+                "adapter_unmatched",
+                "boundary_ambiguous",
+                "retained",
+                "alignment_guess",
+            )
+            or (
+                prepare is None
+                and (not five_prime_resolved or not three_prime_resolved)
+            )
         )
         if len(prepared.sequence) != len(prepared.quality):
             raise ValueError("prepared sequence and quality lengths differ")

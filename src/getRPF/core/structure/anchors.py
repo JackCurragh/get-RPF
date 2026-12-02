@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
+from heapq import nsmallest
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -195,34 +196,189 @@ class AnchorCall:
     insert_ends: Tuple[Optional[int], ...]
     """Per read: the insert-side anchor (tail start when there is a tail,
     otherwise the adapter start); None for unlocated reads and dimers."""
+    candidates: Tuple["AnchorCall", ...] = ()
+    """Supported leaf calls, with coordinates in the original sample order."""
+    conflicting_reads: Tuple[int, ...] = ()
+    """Sample indices where supported candidates imply different insert ends."""
+
+
+@lru_cache(maxsize=1024)
+def _locator_probes(
+    adapter: str, minimum: int, maximum: int, mismatch_rate: float
+) -> Tuple[Tuple[int, str], ...]:
+    """Exact seeds sufficient to find every permitted substitution match.
+
+    For each mismatch budget, partition its shortest permitted overlap into
+    budget + 1 disjoint pieces. At least one piece must match exactly. The
+    same pieces cover longer overlaps until the mismatch budget increases.
+    """
+    probes = set()
+    previous = -1
+    for overlap in range(minimum, maximum + 1):
+        budget = int(mismatch_rate * overlap / 10)
+        if budget == previous:
+            continue
+        previous = budget
+        pieces = budget + 1
+        if pieces > overlap:
+            # An all-mismatch overlap has no guaranteed exact seed.
+            return ()
+        for part in range(pieces):
+            start = part * overlap // pieces
+            end = (part + 1) * overlap // pieces
+            probes.add((start, adapter[start:end]))
+    return tuple(sorted(probes))
 
 
 def locate(read: str, adapter: str, config: InferenceConfig) -> Optional[Hit]:
     """The leftmost acceptable match of ``adapter`` in ``read``."""
-    seed = config.anchor_seed
     n, length = len(read), len(adapter)
-    starts = set()
-    for offset in (0, seed):
-        probe = adapter[offset : offset + seed]
-        if len(probe) < seed:
-            continue
+    maximum = min(n, length)
+    if maximum < config.min_partial_overlap:
+        return None
+    starts: set[int] = set()
+    probes = _locator_probes(
+        adapter,
+        config.min_partial_overlap,
+        maximum,
+        config.max_mismatch_per_10nt,
+    )
+    if not probes:
+        starts.update(range(n - config.min_partial_overlap + 1))
+    for offset, probe in probes:
         i = read.find(probe)
         while i != -1:
-            if i >= offset:
+            if i >= offset and n - (i - offset) >= config.min_partial_overlap:
                 starts.add(i - offset)
             i = read.find(probe, i + 1)
     for start in sorted(starts):
         overlap = min(length, n - start)
         if overlap < config.min_partial_overlap:
             continue
-        mismatches = sum(
-            1
-            for base, expected in zip(read[start : start + overlap], adapter)
-            if base != expected
-        )
+        mismatches = 0
+        for base, expected in zip(read[start : start + overlap], adapter):
+            mismatches += base != expected
+            if mismatches * 10 > config.max_mismatch_per_10nt * overlap:
+                break
         if mismatches * 10 <= config.max_mismatch_per_10nt * overlap:
             return Hit(start, overlap, mismatches, overlap == length)
     return None
+
+
+def _shadowed_adapter(
+    candidate: Tuple[Adapter, Literal["catalogue", "de_novo"], List[Optional[Hit]]],
+    dominant: Tuple[Adapter, Literal["catalogue", "de_novo"], List[Optional[Hit]]],
+    config: InferenceConfig,
+    reads: Sequence[str],
+) -> bool:
+    """A shorter motif is not an independent boundary hypothesis by itself.
+
+    Require the dominant adapter to explain the overwhelming matching population, with
+    compatible overlapping sequence in the overwhelming majority. Occasional
+    earlier biological lookalikes of a short motif are not independent library
+    evidence. A candidate extending outside the dominant adapter remains
+    independent unless its overall mismatch rate is worse or its extension
+    merely absorbs an established homopolymer tail.
+    """
+    adapter, _, hits = candidate
+    longer, _, longer_hits = dominant
+    if len(longer.sequence) <= len(adapter.sequence):
+        return False
+    matched = [
+        (hit, dominant_hit)
+        for hit, dominant_hit in zip(hits, longer_hits)
+        if hit is not None and hit.start >= config.min_insert
+    ]
+    if not matched:
+        return False
+    covered = [
+        (hit, dominant_hit)
+        for hit, dominant_hit in matched
+        if dominant_hit is not None and dominant_hit.start >= config.min_insert
+    ]
+    if len(covered) / len(matched) < config.fixed_base_fraction:
+        return False
+    contained = True
+    compatible = 0
+    candidate_errors = dominant_errors = candidate_bases = dominant_bases = 0
+    for hit, dominant_hit in covered:
+        assert hit is not None and dominant_hit is not None
+        left = max(hit.start, dominant_hit.start)
+        right = min(
+            hit.start + len(adapter.sequence),
+            dominant_hit.start + len(longer.sequence),
+        )
+        if right - left < config.min_partial_overlap:
+            continue
+        if (
+            adapter.sequence[left - hit.start : right - hit.start]
+            != longer.sequence[left - dominant_hit.start : right - dominant_hit.start]
+        ):
+            continue
+        compatible += 1
+        contained &= hit.start >= dominant_hit.start and hit.start + len(
+            adapter.sequence
+        ) <= dominant_hit.start + len(longer.sequence)
+        candidate_errors += hit.mismatches
+        dominant_errors += dominant_hit.mismatches
+        candidate_bases += hit.overlap
+        dominant_bases += dominant_hit.overlap
+    if compatible / len(matched) < config.fixed_base_fraction:
+        return False
+    # A shorter alias can absorb the last base(s) of an established tail.
+    # Use the longer downstream motif as the adapter boundary: otherwise
+    # moving the boundary changes the error budget of tail-run detection.
+    tail_padding = False
+    for offset in range(1, len(adapter.sequence) - config.min_partial_overlap + 1):
+        prefix = adapter.sequence[:offset]
+        if len(set(prefix)) != 1 or not longer.sequence.startswith(
+            adapter.sequence[offset:]
+        ):
+            continue
+        located = [
+            (read, hit)
+            for read, hit in zip(reads, longer_hits)
+            if hit is not None and hit.start >= config.min_insert
+        ]
+        tail_padding = (
+            bool(located)
+            and sum(
+                _run_before(read, hit.start, prefix[0]) >= config.tail_min_run
+                for read, hit in located
+            )
+            / len(located)
+            >= config.tail_min_fraction
+        )
+        if tail_padding:
+            break
+    return (
+        contained
+        or tail_padding
+        or (candidate_errors * dominant_bases > dominant_errors * candidate_bases)
+    )
+
+
+def _anchor_edge_agreement(
+    reads: Sequence[str],
+    adapter: Adapter,
+    hits: Sequence[Optional[Hit]],
+    config: InferenceConfig,
+) -> float:
+    """Measure base agreement in the insert-facing motif across the library.
+
+    Per-read mismatches are permitted, but must not manufacture support for
+    a padded adapter by consuming random pre-adapter bases.
+    """
+    prefix = adapter.sequence[: min(5, len(adapter.sequence))]
+    observed = matching = 0
+    for read, hit in zip(reads, hits):
+        if hit is not None and hit.start >= config.min_insert:
+            for base, expected in zip(
+                read[hit.start : hit.start + len(prefix)], prefix
+            ):
+                observed += 1
+                matching += base == expected
+    return matching / observed if observed else 0.0
 
 
 def find_anchor(
@@ -237,12 +393,76 @@ def find_anchor(
     total = len(reads)
     scans: List[Tuple[Adapter, Literal["catalogue", "de_novo"], List[Optional[Hit]]]]
     scans = [(a, "catalogue", _scan(reads, a.sequence, config)) for a in catalogue]
-    if max((_support(hits, config) for _, _, hits in scans), default=0.0) < (
-        config.min_anchor_support
-    ):
-        found = discover(reads, config)
-        if found is not None:
-            scans.append((found, "de_novo", _scan(reads, found.sequence, config)))
+    edge_agreements = {
+        adapter.sequence: _anchor_edge_agreement(reads, adapter, hits, config)
+        for adapter, _, hits in scans
+    }
+    weak_edges = [
+        Alternative(
+            adapter.name,
+            "contradicted",
+            f"only {edge_agreements[adapter.sequence]:.1%} base agreement in "
+            f"the insert-facing motif (need {config.fixed_base_fraction:.0%}); "
+            "per-read mismatches do not establish a constant adapter edge",
+        )
+        for adapter, _, hits in scans
+        if _support(hits, config) >= config.min_anchor_support
+        and edge_agreements[adapter.sequence] < config.fixed_base_fraction
+    ]
+    scans = [
+        scan
+        for scan in scans
+        if edge_agreements[scan[0].sequence] >= config.fixed_base_fraction
+    ]
+    strong_known = [
+        hits
+        for _, _, hits in scans
+        if _support(hits, config) >= config.min_anchor_support
+    ]
+    unexplained = [
+        read
+        for index, read in enumerate(reads)
+        if not any(
+            (hit := hits[index]) is not None and hit.start >= config.min_insert
+            for hits in strong_known
+        )
+    ]
+    # Discovery is bounded, including when a known adapter already explains
+    # most reads. Validate each discovered sequence on the full source sample
+    # before retaining it; library-wide support remains visible separately.
+    supported_denovo = set()
+    seen = {adapter.sequence for adapter, _, _ in scans}
+    if len(unexplained) >= config.denovo_min_support * total:
+        for number in range(4):
+            if not unexplained:
+                break
+            found = discover(unexplained, config)
+            if found is None:
+                break
+            source_hits = _scan(unexplained, found.sequence, config)
+            if _support(source_hits, config) < config.min_anchor_support:
+                break
+            if found.sequence not in seen:
+                found = replace(found, name=f"de_novo:{number + 1}")
+                hits = _scan(reads, found.sequence, config)
+                minimum = (
+                    config.denovo_min_support
+                    if strong_known
+                    else config.min_anchor_support
+                )
+                if (
+                    _support(hits, config) >= minimum
+                    and _anchor_edge_agreement(reads, found, hits, config)
+                    >= config.fixed_base_fraction
+                ):
+                    scans.append((found, "de_novo", hits))
+                    supported_denovo.add(found.sequence)
+                    seen.add(found.sequence)
+            unexplained = [
+                read
+                for read, hit in zip(unexplained, source_hits)
+                if hit is None or hit.start < config.min_insert
+            ]
     scans.sort(
         key=lambda scan: (
             _support(scan[2], config),
@@ -251,6 +471,27 @@ def find_anchor(
         ),
         reverse=True,
     )
+    shadowed = []
+    support_by_sequence = {
+        adapter.sequence: _support(hits, config) for adapter, _, hits in scans
+    }
+    retained: List[
+        Tuple[Adapter, Literal["catalogue", "de_novo"], List[Optional[Hit]]]
+    ] = []
+    for scan in scans:
+        if any(
+            _shadowed_adapter(scan, dominant, config, reads)
+            for dominant in scans
+            if dominant is not scan
+            and (
+                support_by_sequence[dominant[0].sequence] >= config.min_anchor_support
+                or dominant[0].sequence in supported_denovo
+            )
+        ):
+            shadowed.append(scan[0].name)
+        else:
+            retained.append(scan)
+    scans = retained
 
     downstream_alternatives = tuple(
         Alternative(
@@ -284,6 +525,7 @@ def find_anchor(
         )
         for adapter, _, hits in scans[1:]
         if _support(hits, config) < config.min_anchor_support
+        and adapter.sequence not in supported_denovo
     )
 
     if best_adapter is None or best_support < config.min_anchor_support:
@@ -320,6 +562,7 @@ def find_anchor(
                 Evidence("anchor", "best_support", round(best_support, 4), total),
             ),
             other_alternatives
+            + tuple(weak_edges)
             + tuple(
                 Alternative(
                     f"{item.adapter.name}:{item.overlap}nt",
@@ -332,15 +575,43 @@ def find_anchor(
             f"No 3' anchor: {reason} ({support_text}).",
         )
 
-    competing = [
-        (adapter, hits)
-        for adapter, _, hits in scans[1:]
+    supported = [
+        (adapter, source, hits)
+        for adapter, source, hits in scans
         if _support(hits, config) >= config.min_anchor_support
-        and not _related(adapter.sequence, best_adapter.sequence)
+        or adapter.sequence in supported_denovo
     ]
     assert best_source is not None
     call = _anchor_call(reads, best_adapter, best_source, best_hits, config)
+    candidates = tuple(
+        _anchor_call(reads, adapter, source, hits, config)
+        for adapter, source, hits in supported
+    )
+    conflicts = tuple(
+        index
+        for index in range(total)
+        if len(
+            {
+                candidate.insert_ends[index]
+                for candidate in candidates
+                if candidate.insert_ends[index] is not None
+            }
+        )
+        > 1
+    )
+    call = replace(call, candidates=candidates, conflicting_reads=conflicts)
     evidence = [observation_evidence, *_anchor_evidence(call, best_hits, config)]
+    if shadowed:
+        evidence.append(
+            Evidence(
+                "anchor",
+                "shadowed_adapter_aliases",
+                shadowed,
+                total,
+                note="longer compatible evidence explains at least "
+                f"{config.fixed_base_fraction:.0%} of each alias matching-read population",
+            )
+        )
     evidence.extend(
         Evidence(
             "anchor_audit",
@@ -351,17 +622,37 @@ def find_anchor(
         )
         for item in short_candidates
     )
-    alternatives = list(other_alternatives + downstream_alternatives)
-    for adapter, hits in competing:
+    alternatives = list(
+        other_alternatives + tuple(weak_edges) + downstream_alternatives
+    )
+    competing = [
+        candidate
+        for candidate in candidates
+        if candidate.adapter.sequence != call.adapter.sequence
+    ]
+    for candidate in competing:
         alternatives.append(
             Alternative(
-                adapter.name,
+                candidate.adapter.name,
                 "weakly_compatible",
-                f"also located in {_support(hits, config):.1%} of reads: "
-                "possibly a mixed library",
+                f"also located in {candidate.support:.1%} of reads; "
+                + (
+                    "the same per-read insert boundaries"
+                    if candidate.insert_ends == call.insert_ends
+                    else "a distinct boundary or matching-read population"
+                ),
             )
         )
-    if competing:
+    evidence.append(
+        Evidence(
+            "anchor",
+            "conflicting_boundary_reads",
+            len(conflicts),
+            total,
+            note="candidate identities alone do not establish boundary disagreement",
+        )
+    )
+    if any(candidate.insert_ends != call.insert_ends for candidate in competing):
         status = Status.AMBIGUOUS
     elif call.tail_base is not None:
         status = Status.INTERVAL
@@ -405,7 +696,9 @@ def discover(reads: Sequence[str], config: InferenceConfig) -> Optional[Adapter]
     minimum = config.denovo_min_support * len(sample)
     candidates = [
         kmer
-        for kmer, count in counts.most_common(50)
+        for kmer, count in nsmallest(
+            50, counts.items(), key=lambda item: (-item[1], item[0])
+        )
         if count >= minimum
         and not _low_complexity(kmer)
         and not any(_related(kmer, element.sequence) for element in DOWNSTREAM)
@@ -428,7 +721,7 @@ def _extend(
 ) -> Optional[str]:
     sequence = kmer
     left = 0
-    while len(sequence) < config.denovo_max_length:
+    while True:
         bases = Counter(
             read[p - left - 1] for read, p in occurrences if p - left - 1 >= 0
         )
@@ -440,6 +733,11 @@ def _extend(
             break  # diverse upstream: this is where the adapter starts
         if sequence[:2] == base * 2:
             break  # a growing homopolymer is a tail, not the adapter
+        if len(sequence) >= config.denovo_max_length:
+            # Exhausting the extension budget does not establish an edge.
+            # Try another seed nearer the insert-facing boundary instead of
+            # reporting an arbitrary window inside the adapter/construct.
+            return None
         sequence = base + sequence
         left += 1
     right = 0

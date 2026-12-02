@@ -56,7 +56,9 @@ def test_loader_records_post_rpf_technical_regions():
         if arch.protocol_name == "arabidopsis_thaliana_timeseries_2024"
     )
 
-    assert mcglincy.post_rpf_trim_bases == 10
+    # The five-base barcode is part of each adapter alternative; only the
+    # five random linker bases precede it (McGlincy & Ingolia 2017).
+    assert mcglincy.post_rpf_trim_bases == 5
     assert tcp.post_rpf_trim_bases == 4
     assert arabidopsis.post_rpf_trim_bases == 5
 

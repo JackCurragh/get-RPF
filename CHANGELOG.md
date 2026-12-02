@@ -9,6 +9,49 @@ Releases before 0.4.0 predate this file. Five tags (v0.2.1 through v0.3.1) were
 cut, none of which published to PyPI, and none of which had a test gate in front
 of them.
 
+## [0.6.1] - 2026-12-02
+
+### Added
+- Complete, sourced read-layout candidates with sequence alternatives, IUPAC
+  constraints, explicit architectures and custom seqspec directories in
+  preparation; custom adapters also participate in structure inference.
+- Per-input-length trimming plans with bounded, strand-aware local STAR
+  fallback for unresolved endpoints. Sparse, conflicting and unavailable
+  evidence retains reads instead of withholding the sample.
+- Source-backed NEXTflex, QIAseq, OTTR, Ingolia 2012, NEBNext and explicit
+  SMARTer definitions, plus a protocol coverage and limitations inventory.
+- An executable exact-insert canary with reference-free, supplied-layout,
+  clipping-recovery and final-placement controls.
+
+### Fixed
+- Published degenerate-barcode alphabets can corroborate otherwise unresolved
+  prefix positions using alphabet-relative entropy and composition-relative
+  agreement, with per-position support and independently located anchors.
+  Diagenode's NNNNBBNNNBBB + NGGG construct supplies such a hypothesis.
+- Adapter matching now finds substitution matches permitted by its declared
+  mismatch and overlap rules even when an original exact seed contains errors.
+- Technical spans cannot extend through unsupported or biological positions.
+- Powered anchored cohorts supply the read-start pileup, avoiding unrelated
+  fragments grouped on residual adapter sequence; unanchored inference remains
+  available when that cohort is underpowered.
+- Tail-padded adapter aliases defer to longer downstream evidence, and adapter
+  edge support measures base agreement while tolerating supported substitutions.
+- De novo seed ties are deterministic; exhausting the upstream extension budget
+  cannot create an internal adapter boundary.
+- Residual adapter discovery works alongside known adapters; supported adapter
+  alternatives are retained and compared by insert coordinates.
+- Correct the McGlincy 2017 layout's missing 5' random bases and duplicate
+  barcode accounting from the primary protocol.
+- Failed per-read fixed-block checks remain unresolved; residual clipping
+  rules cannot mix different previously applied cuts or undo recipe limits.
+- Strict seqspec replay rejects ambiguous alternatives and variable removable
+  spans rather than silently choosing their first or maximum value.
+- Preparation audit mode no longer writes collapsed reads.
+
+The new preparation report is `getrpf.preparation/2`, with original-coordinate
+trim rules and actual applied cuts by input length. Operational clipping
+support is not a calibrated probability or a biological QC verdict.
+
 ## [0.6.0] - 2026-11-23
 
 ### Added

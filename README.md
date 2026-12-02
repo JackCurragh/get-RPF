@@ -59,6 +59,22 @@ pip install -e .
 
 ## Quick start
 
+### Production alignment preparation
+
+```bash
+getRPF extract sample.fastq.gz sample_trimmed.fastq \
+  --prepare-for-alignment --infer-reads 1000000 \
+  --star-index /reference/star --collapsed-only
+```
+
+Preparation applies supported protocol/sequence cuts and learns unresolved
+per-input-length cuts from a bounded alignment when a reference is supplied.
+Unresolved reads are retained for Local alignment and downstream biological QC.
+Supply custom layouts with `--seqspec-dir`, or a known layout with
+`--architecture`. Full structure annotation and insert recovery are reported
+separately. See the [production contract](docs/production_trimming_0.6.1.md) and
+[sourced protocol coverage](docs/protocol_coverage.md).
+
 ### 1. Basic RPF Extraction
 
 Extract RPFs using built-in architecture database:

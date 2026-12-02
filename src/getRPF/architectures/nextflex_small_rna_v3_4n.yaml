@@ -1,0 +1,36 @@
+seqspec_version: 0.3.0
+assay_id: nextflex_small_rna_v3_4n
+name: 'NEXTflex Small RNA v3: 4N + insert + 4N + adapter'
+modalities:
+- rna
+getrpf_protocol:
+  automatic: true
+  evidence_tier: vendor
+  source_url: https://www.uusmb.unam.mx/assets/BibARN1.pdf
+  read_orientation: as_sequenced
+  reviewed: '2026-12-02'
+  scope: specified library chemistry; not every kit version
+  notes: 'Manufacturer manual reproduced by UNAM, data analysis: clip TGGAATTCTCGGGTGCCAAGG,
+    then remove first and last four bases. Not a claim about all NEXTflex versions.'
+sequence_spec:
+- region_id: ligation_random_5p
+  region_type: umi
+  sequence_type: random
+  min_len: 4
+  max_len: 4
+- region_id: insert
+  region_type: cdna
+  sequence_type: joined
+  min_len: 0
+  max_len: 1000
+- region_id: ligation_random_3p
+  region_type: umi
+  sequence_type: random
+  min_len: 4
+  max_len: 4
+- region_id: adapter
+  region_type: adapter
+  sequence_type: fixed
+  sequence: TGGAATTCTCGGGTGCCAAGG
+  min_len: 21
+  max_len: 21

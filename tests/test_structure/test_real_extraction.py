@@ -7,6 +7,7 @@ inference sample (the first 300k).
 """
 
 import itertools
+from collections import Counter
 from functools import lru_cache
 
 import pytest
@@ -71,3 +72,50 @@ def test_audit_and_production_agree_on_real_reads(tmp_path):
         path, tmp_path / "out.fastq.gz", architecture, limit=50_000
     )
     assert audit.to_dict() == production.to_dict()
+
+
+def test_distributed_umi_preparation_without_reference_preserves_real_read_counts(
+    tmp_path,
+):
+    from getRPF.core.structure.anchors import locate
+    from getRPF.core.structure.assemble import build_preparation_architecture
+    from getRPF.core.structure.config import InferenceConfig
+    from getRPF.core.structure.transform import prepare_reads
+    from getRPF.core.structure.trim_plan import build_trim_plan
+    from getRPF.core.structure.workflow import _preparer
+
+    result = run("SRR3945930")
+    config = InferenceConfig()
+    architecture = build_preparation_architecture(result, config)
+    prepare = _preparer(result, architecture, config, False, True, True)
+    records = list(itertools.islice(iter_fastq(_path("SRR3945930")), 600_000, 610_000))
+    assert len(records) == 10_000
+    plan = build_trim_plan([s for _, s, _ in records], prepare, config, None, True)
+    expected = Counter()
+    rejections = Counter()
+    checked = 0
+    for _, sequence, quality in records:
+        prepared = plan.prepare(sequence, quality)
+        hit = locate(sequence, result.q1.value.adapter.sequence, config)
+        if prepared.rejection:
+            assert prepared.rejection == "adapter_dimer"
+            assert hit is not None and hit.start < config.min_insert
+            rejections[prepared.rejection] += 1
+            continue
+        assert prepared.cut_5p == 3
+        if hit is not None and hit.start >= config.min_insert:
+            assert prepared.sequence == sequence[3 : hit.start - 4]
+            checked += 1
+        expected[prepared.sequence] += 1
+    assert checked >= 1000
+    fastq = tmp_path / "held_out.fastq"
+    with fastq.open("w") as handle:
+        for header, sequence, quality in records:
+            handle.write(f"{header}\n{sequence}\n+\n{quality}\n")
+    counts = Counter()
+    summary = prepare_reads(fastq, architecture, config, counts, prepare=plan.prepare)
+    assert summary.input_reads == 10_000
+    assert summary.emitted_reads + sum(summary.rejected.values()) == 10_000
+    assert summary.rejected == rejections
+    assert counts == expected
+    assert sum(counts.values()) == summary.emitted_reads

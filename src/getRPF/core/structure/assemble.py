@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
-from .anchors import AnchorCall, find_anchor, search_window
+from .anchors import Adapter, AnchorCall, find_anchor, search_window
 from .config import InferenceConfig
 from .model import (
     Alternative,
@@ -52,11 +52,12 @@ def infer_structure(
     reads: Sequence[str],
     headers: Sequence[str] = (),
     config: Optional[InferenceConfig] = None,
+    catalogue: Optional[Sequence[Adapter]] = None,
 ) -> StructureInference:
     config = config or InferenceConfig()
     reads = list(reads[: config.sample_reads])
     observation = observe(reads, headers, config)
-    q1 = find_anchor(reads, observation, config)
+    q1 = find_anchor(reads, observation, config, catalogue)
     call = q1.value if isinstance(q1.value, AnchorCall) else None
 
     # Trimmed reads: the read end is the anchor. Raw reads without an anchor:
@@ -65,7 +66,16 @@ def infer_structure(
         list(call.insert_ends) if call is not None else None
     )
     window = search_window(call, observation, config)
-    junctions = infer_junctions(reads, anchors, config, window=window)
+    from .protocols import load_protocols
+
+    prefixes = (
+        load_protocols().degenerate_prefixes(call.adapter.sequence, call.tail_base)
+        if call is not None
+        else ()
+    )
+    junctions = infer_junctions(
+        reads, anchors, config, window=window, prefix_patterns=prefixes
+    )
     if call is None and observation.input_state != "trimmed":
         junctions = replace(
             junctions,

@@ -210,6 +210,12 @@ class InferenceConfig:
     align_threads: int = 4
     """STAR threads."""
 
+    alignment_length_min_support: int = 200
+    """Usable diagnostic alignments required per input-length/endpoint group."""
+
+    alignment_length_mode_fraction: float = 0.70
+    """Minimum joint residual-clip agreement for a reviewable length rule."""
+
     align_min_matched: int = 15
     """Fewest aligned bases for an alignment to count."""
 

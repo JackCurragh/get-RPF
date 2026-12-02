@@ -1,0 +1,27 @@
+seqspec_version: 0.3.0
+assay_id: nebnext_small_rna_illumina
+name: NEBNext Small RNA Illumina Read 1
+modalities:
+- rna
+getrpf_protocol:
+  automatic: true
+  evidence_tier: vendor
+  source_url: https://www.neb.com/en-us/faqs/how-should-my-nebnext-small-rna-library-be-trimmed
+  read_orientation: as_sequenced
+  reviewed: '2026-12-02'
+  scope: specified library chemistry; not every kit version
+  notes: Vendor explicitly specifies Read1 3-prime adapter and no left trimming. Adapter
+    identity remains shared with other chemistries, so automatic selection cannot
+    identify NEBNext by this motif alone.
+sequence_spec:
+- region_id: insert
+  region_type: cdna
+  sequence_type: joined
+  min_len: 0
+  max_len: 1000
+- region_id: adapter
+  region_type: adapter
+  sequence_type: fixed
+  sequence: AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC
+  min_len: 34
+  max_len: 34

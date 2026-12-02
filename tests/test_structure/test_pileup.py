@@ -7,11 +7,25 @@ the truth allows.
 
 from collections import Counter
 
+import pytest
+
 from getRPF.core.structure import Status, infer_junctions
 from getRPF.core.structure.config import InferenceConfig
-from getRPF.core.structure.pileup import _score, _Tally
+from getRPF.core.structure.pileup import (
+    FrameProfile,
+    Pileup,
+    PositionStats,
+    _score,
+    _Tally,
+    call_junction,
+)
 
 from .sim import barcode, fixed, nta, random_bases, simulate
+
+DEGENERATE_PREFIX = (
+    "NNNNBBNNNBBBNGGG",
+    "https://patents.google.com/patent/EP3798319A1/en",
+)
 
 
 def infer(library, trimmed=False):
@@ -58,6 +72,62 @@ def test_case4_random_blocks_in_both_frames():
     assert result.q3.value.technical_length == 4
     assert result.first_pass.consensus_trim == (0, 0)
     assert result.pileup.consensus_trim == (3, 4)
+
+
+def test_source_degenerate_barcode_requires_position_by_position_support():
+    pattern = DEGENERATE_PREFIX[0][:-3]
+
+    def degenerate(rng):
+        return "".join(rng.choice("CGT" if b == "B" else "ACGT") for b in pattern)
+
+    library = simulate(five_prime=[degenerate, fixed("GGG")])
+    ordinary = infer_junctions(library.reads, library.anchors, window=24)
+    assert ordinary.q2.value.technical_length == 4
+    result = infer_junctions(
+        library.reads, library.anchors, window=24, prefix_patterns=[DEGENERATE_PREFIX]
+    )
+    assert result.q2.status is Status.RESOLVED
+    assert result.q2.value.blocks == (("random", 13), ("fixed", 3))
+    assert result.pileup.consensus_trim == (16, 0)
+    assert any(e.metric == "corroborated_degenerate_prefix" for e in result.q2.evidence)
+
+
+@pytest.mark.parametrize(
+    "gap", ["unscored", "biology", "intermediate", "wrong_alphabet"]
+)
+def test_source_pattern_cannot_bridge_unsupported_position(gap):
+    pattern = DEGENERATE_PREFIX[0]
+    positions = []
+    for i, base in enumerate(pattern + "NN"):
+        allowed = "CGT" if base == "B" else (base if base in "ACGT" else "ACGT")
+        composition = {b: (1 / len(allowed) if b in allowed else 0) for b in "ACGT"}
+        agreement = 0.99 if i >= 13 else 0.3
+        entropy = 0 if 13 <= i < 16 else (1.585 if base == "B" else 2.0)
+        if i == 4:
+            if gap == "wrong_alphabet":
+                composition = {b: 0.25 for b in "ACGT"}
+            else:
+                agreement = {"unscored": None, "biology": 0.99, "intermediate": 0.65}[
+                    gap
+                ]
+        positions.append(
+            PositionStats(
+                i + 1,
+                1000,
+                agreement,
+                composition,
+                entropy,
+                max(composition.values()),
+                {},
+            )
+        )
+    profile = FrameProfile("read_start", tuple(positions))
+    pileup = Pileup(100, 1000, 1000, (0, 0), profile, profile)
+    answer = call_junction(profile, pileup, [], InferenceConfig(), [DEGENERATE_PREFIX])
+    assert answer.value.technical_length == 4
+    assert not any(
+        e.metric == "corroborated_degenerate_prefix" for e in answer.evidence
+    )
 
 
 def test_case6_five_prime_nta_is_an_interval_not_a_trim():
@@ -125,6 +195,24 @@ def test_five_prime_profile_uses_reads_without_a_located_three_prime_anchor():
     assert result.q3.status is Status.NOT_OBSERVABLE
 
 
+def test_powered_anchored_cohort_excludes_unlocated_adapter_seed_contamination():
+    library = simulate(
+        five_prime=[random_bases(3)], three_prime=[random_bases(4)], n_reads=10000
+    )
+    baseline = infer(library)
+    # These reads have unknown insert ends. Their common technical suffix
+    # must not group unrelated biology into the powered anchored cohort.
+    unlocated = [read[:35] + "CTGTAGGCACCATCAAT" for read in library.reads]
+    result = infer_junctions(
+        library.reads + unlocated, library.anchors + [None] * len(unlocated)
+    )
+    assert result.q2 == baseline.q2
+    assert result.q3 == baseline.q3
+    assert result.pileup.reads_used == len(library.reads)
+    assert result.q2.value.blocks == (("random", 3),)
+    assert result.q3.value.blocks == (("random", 4),)
+
+
 def test_every_answer_carries_provenance():
     result = infer(simulate(five_prime=[random_bases(5)]))
     for answer in (result.q2, result.q3):
@@ -148,3 +236,53 @@ def test_four_way_tied_consensus_does_not_pass_random_cutoff():
     _score(Counter({"A": 1, "C": 1, "G": 1, "T": 1}), "A", False, tally, min_others=3)
     assert tally.scored == 1
     assert tally.agree == 0.25
+
+
+@pytest.mark.parametrize("frame", ["read_start", "anchor"])
+@pytest.mark.parametrize("gap", ["intermediate", "biology", "unscored"])
+def test_later_fixed_position_cannot_extend_trim_across_unsupported_gap(frame, gap):
+    def position(index, kind):
+        agreement = {
+            "random": 0.25,
+            "fixed": 0.99,
+            "intermediate": 0.65,
+            "biology": 0.99,
+            "unscored": None,
+        }[kind]
+        return PositionStats(
+            index,
+            1000 if agreement is not None else 0,
+            agreement,
+            {"A": 1.0} if kind == "fixed" else {b: 0.25 for b in "ACGT"},
+            0.0 if kind == "fixed" else 2.0,
+            1.0 if kind == "fixed" else 0.25,
+            {},
+        )
+
+    profile = FrameProfile(
+        frame,
+        tuple(
+            position(index + 1, kind)
+            for index, kind in enumerate(["random", gap, "fixed", "biology", "biology"])
+        ),
+    )
+    pileup = Pileup(
+        100,
+        1000,
+        1000,
+        (0, 0),
+        profile,
+        profile,
+        anchor_groups=100,
+        anchor_reads_grouped=1000,
+        anchor_reads_used=1000,
+    )
+    answer = call_junction(profile, pileup, ["ACGT" * 4] * 200, InferenceConfig())
+    assert answer.value.technical_length == 1
+    assert sum(length for _, length in answer.value.blocks) == 1
+    if gap != "biology":
+        assert answer.status is Status.AMBIGUOUS
+        assert any(
+            e.metric == "retained_technical_after_unsupported_gap"
+            for e in answer.evidence
+        )

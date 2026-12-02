@@ -3,20 +3,16 @@ name: Release
 # The single release path. Pushing a `vX.Y.Z` tag (which `bump2version`
 # creates) produces, in this order and only if each step passes:
 #
-#   gate    -> the full CI gate, re-run on the tag (calls ci.yml; not a copy)
+#   verify  -> main ancestry and consistent package/citation versions
+#   gate    -> full CI plus Linux runtime canary (calls ci.yml; not a copy)
 #   pypi    -> sdist + wheel to PyPI via Trusted Publishing (OIDC, no token)
 #   image   -> ghcr.io/<owner>/get-rpf:vX.Y.Z, :X.Y and :latest
 #   release -> a GitHub Release with the distributions attached
 #
-# `:latest` means "the most recent release" and is written here only. The tip
-# of main is published as `:main` / `:sha-<short>` by ci.yml. Nothing else in
-# the repo pushes a container tag (REPO_CONTRACT.md 5.5).
-#
-# One-time PyPI setup is NOT done yet: `getrpf` does not exist on PyPI, so the
-# first release needs the *pending* publisher flow at
-# pypi.org/manage/account/publishing/ -- there is no project page to add a
-# publisher to until the project exists (5.4). Workflow name is the filename,
-# `release.yml`, not the `name:` above; the environment must be `pypi`.
+# `:latest` is written only here. ci.yml publishes the integration tip as :dev.
+# PyPI uses Trusted Publishing bound to release.yml and environment pypi.
+# The release image is tested locally on the Linux runner before its versioned
+# tags are pushed, then smoke-tested again through the published digest.
 #
 # Do not push a tag until the tool is ready to be used by someone else
 # (REPO_CONTRACT.md 9.1). Everything else here is live now.
@@ -30,8 +26,39 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify release tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require main ancestry and matching versions
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python - <<'PYVERIFY'
+          import configparser
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          assert re.fullmatch(r"v\d+\.\d+\.\d+", tag), tag
+          package = re.search(r'__version__ = "([^"\n]+)"', Path("src/getRPF/__init__.py").read_text()).group(1)
+          citation = re.search(r"^version: (.+)$", Path("CITATION.cff").read_text(), re.MULTILINE).group(1).strip()
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          config = configparser.ConfigParser()
+          config.read(".bumpversion.cfg")
+          assert {tag[1:], package, citation, project, config["bumpversion"]["current_version"]} == {tag[1:]}
+          PYVERIFY
+
   gate:
     name: CI gate
+    needs: verify
     uses: ./.github/workflows/ci.yml
     # A called workflow's jobs may not request more permission than the
     # calling job grants, and GitHub validates that at STARTUP -- before any
@@ -64,7 +91,7 @@ jobs:
 
   image:
     name: Publish release container
-    needs: gate
+    needs: [gate, pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -95,23 +122,45 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      - name: Build and push
+      - name: Build candidate release image
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify candidate runtime before publishing
+        run: |
+          docker run --rm "${{ steps.build.outputs.imageid }}" \
+            python /app/scripts/run_preparation_canary.py \
+            --output-dir /tmp/getrpf-canary \
+            --star-bin /app/.pixi/envs/default/bin/STAR
+
+      - name: Push validated release image
+        id: push
+        env:
+          RELEASE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then docker push "$tag"; fi
+          done <<< "$RELEASE_TAGS"
+          first_tag="${RELEASE_TAGS%%$'\n'*}"
+          docker pull "$first_tag"
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' "$first_tag")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
       - name: Smoke test pushed image
         run: |
           set -euo pipefail
-          image="${{ steps.img.outputs.name }}@${{ steps.build.outputs.digest }}"
+          image="${{ steps.push.outputs.image }}"
           docker run --rm "$image" getRPF --version
           for sub in extract extract-rpf; do
             docker run --rm "$image" getRPF "$sub" --help > "/tmp/help_$sub.txt"

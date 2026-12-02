@@ -7,7 +7,7 @@ name: CI
 # a drifting copy of it. Jobs added here are automatically enforced at release
 # time; there is no second place to update.
 #
-# The `image` job publishes the moving `:main` / `:sha-<short>` container tags
+# The `image` job publishes the moving `:dev` container tag
 # and is gated on lint+test. Release tags (`:vX.Y.Z`, `:X.Y`, `:latest`) are
 # published by release.yml instead (REPO_CONTRACT.md 5.5). The workflow this
 # replaced, build_container.yml, wrote both sets from one file and pushed on
@@ -154,13 +154,36 @@ jobs:
           name: dist
           path: dist/
 
+  runtime-canary:
+    name: Linux runtime canary
+    needs: [lint, typecheck, test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build candidate runtime
+        run: docker build --tag getrpf-canary:ci .
+      - name: Verify exact inserts and final STAR placements
+        run: |
+          mkdir -p "$RUNNER_TEMP/getrpf-canary"
+          docker run --rm \
+            -v "$RUNNER_TEMP/getrpf-canary:/canary" \
+            getrpf-canary:ci python /app/scripts/run_preparation_canary.py \
+            --output-dir /canary --star-bin /app/.pixi/envs/default/bin/STAR
+      - name: Upload runtime canary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-canary
+          path: ${{ runner.temp }}/getrpf-canary/summary.json
+          if-no-files-found: warn
+
   image:
-    name: Publish :main container
-    # Moving tags for the tip of main only. Release tags come from
-    # release.yml. Gated on lint+test so a broken tree cannot reach the
+    name: Publish :dev container
+    # Moving tags for the tip of dev only. Release tags come from
+    # release.yml. Gated on all checks and the runtime canary before reaching the
     # registry -- build_container.yml had no test gate whatsoever.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [lint, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: [lint, typecheck, test, build, runtime-canary]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -192,8 +215,7 @@ jobs:
         with:
           images: ${{ steps.img.outputs.name }}
           tags: |
-            type=raw,value=main
-            type=sha,prefix=sha-
+            type=raw,value=dev
 
       - name: Build and push
         id: build

@@ -10,9 +10,11 @@ docs/release_qc_and_terminal_trimming_plan.md sections 4, 10, and M6.
 import importlib.metadata
 import json
 import logging
+import random
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from ..utils.file_utils import get_file_opener
 from .apply import override_rule_record, plan_from_file
 from .processors.collapsed import parse_collapsed_fasta
 from .processors.identity_screen import identity_screen
@@ -62,18 +64,98 @@ def _weighted_extracted_population(
     both zeroes out the duplication signal and skews the length shape.
     """
     collapsed_path = output_file.with_suffix(".collapsed.fa")
-    if not collapsed_path.exists():
+    rng = random.Random(0)
+
+    if collapsed_path.exists():
+        sequences, counts = parse_collapsed_fasta(collapsed_path, "seq{id}_x{count}")
+
+        length_distribution: Dict[int, int] = {}
+        seq_list: List[str] = []
+        weights: List[int] = []
+        total_reads = 0
+        for header, seq in sequences.items():
+            count = counts.get(header, 1)
+            length_distribution[len(seq)] = length_distribution.get(len(seq), 0) + count
+            seq_list.append(seq)
+            weights.append(count)
+            total_reads += count
+
+        if not seq_list:
+            return [], length_distribution
+
+        if total_reads <= MAX_IDENTITY_SCREEN_READS:
+            reads: List[str] = []
+            for seq, count in zip(seq_list, weights):
+                reads.extend([seq] * count)
+            return reads, length_distribution
+
+        # Count-weighted sample across all unique sequences rather than taking
+        # the top-count sequences greedily (which would saturate on a few reads).
+        reads = rng.choices(seq_list, weights=weights, k=MAX_IDENTITY_SCREEN_READS)
+        return reads, length_distribution
+
+    # Fallback when collapse_output=False: stream extracted output_file directly
+    if not output_file.exists():
         return [], {}
 
-    sequences, counts = parse_collapsed_fasta(collapsed_path, "seq{id}_x{count}")
-
-    length_distribution: Dict[int, int] = {}
-    reads: List[str] = []
-    for header, seq in sequences.items():
-        count = counts.get(header, 1)
-        length_distribution[len(seq)] = length_distribution.get(len(seq), 0) + count
-        if len(reads) < MAX_IDENTITY_SCREEN_READS:
-            reads.extend([seq] * min(count, MAX_IDENTITY_SCREEN_READS - len(reads)))
+    length_distribution = {}
+    reads = []
+    seen = 0
+    opener = get_file_opener(output_file)
+    with opener(output_file, "rt") as f:
+        first = f.readline()
+        if not first:
+            return [], {}
+        is_fastq = first.startswith("@")
+        if is_fastq:
+            while first:
+                seq = f.readline().strip()
+                f.readline()  # '+'
+                f.readline()  # qual
+                if seq:
+                    length_distribution[len(seq)] = (
+                        length_distribution.get(len(seq), 0) + 1
+                    )
+                    seen += 1
+                    if len(reads) < MAX_IDENTITY_SCREEN_READS:
+                        reads.append(seq)
+                    else:
+                        j = rng.randrange(seen)
+                        if j < MAX_IDENTITY_SCREEN_READS:
+                            reads[j] = seq
+                first = f.readline()
+        else:
+            cur_parts: List[str] = []
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if cur_parts:
+                        seq = "".join(cur_parts)
+                        length_distribution[len(seq)] = (
+                            length_distribution.get(len(seq), 0) + 1
+                        )
+                        seen += 1
+                        if len(reads) < MAX_IDENTITY_SCREEN_READS:
+                            reads.append(seq)
+                        else:
+                            j = rng.randrange(seen)
+                            if j < MAX_IDENTITY_SCREEN_READS:
+                                reads[j] = seq
+                        cur_parts = []
+                else:
+                    cur_parts.append(line)
+            if cur_parts:
+                seq = "".join(cur_parts)
+                length_distribution[len(seq)] = length_distribution.get(len(seq), 0) + 1
+                seen += 1
+                if len(reads) < MAX_IDENTITY_SCREEN_READS:
+                    reads.append(seq)
+                else:
+                    j = rng.randrange(seen)
+                    if j < MAX_IDENTITY_SCREEN_READS:
+                        reads[j] = seq
 
     return reads, length_distribution
 

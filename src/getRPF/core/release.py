@@ -79,7 +79,7 @@ def check_self_consistency(
 
         # The last position we removed should not look clearly biological
         # (else we're cutting into the insert, not the artifact).
-        if trim_3p > 0 and entropies[trim_3p - 1] >= median_baseline:
+        if 0 < trim_3p <= len(entropies) and entropies[trim_3p - 1] >= median_baseline:
             no_overtrim = False
 
     return {

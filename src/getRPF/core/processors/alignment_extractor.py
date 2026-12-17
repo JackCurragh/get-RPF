@@ -885,9 +885,17 @@ class AlignmentBasedExtractor:
         else:
             overall_confidence = "low"
 
-        # Additional validation: RPF length distribution
+        # Additional validation: read-count-weighted median RPF length
         if rpf_lengths:
-            median_rpf = sorted(rpf_lengths.keys())[len(rpf_lengths) // 2]
+            total_rpf = sum(rpf_lengths.values())
+            half = total_rpf / 2
+            running = 0
+            median_rpf = 0
+            for length in sorted(rpf_lengths.keys()):
+                running += rpf_lengths[length]
+                if running >= half:
+                    median_rpf = length
+                    break
             if median_rpf < 20 or median_rpf > 40:
                 validation_warnings.append(f"Unusual median RPF length: {median_rpf}")
                 overall_confidence = "low"

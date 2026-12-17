@@ -1025,7 +1025,9 @@ class RPFExtractor:
                     rpf_seq = rpf_seq[:-post_rpf_trim_bases]
                 return rpf_seq
             else:
-                return sequence[rpf_start + trim_5p : rpf_end]
+                start_pos = rpf_start + trim_5p
+                end_pos = max(start_pos, rpf_end - trim_3p - post_rpf_trim_bases)
+                return sequence[start_pos:end_pos]
 
         collapser = TwoStageCollapser(logger=logger)
 

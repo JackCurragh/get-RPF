@@ -21,7 +21,7 @@ except ImportError:
     logger = logging.getLogger(__name__)
     logger.warning("pysam not available - soft-clipping analysis will be disabled")
 
-from ...utils.file_utils import cleanup_temp_files, create_temp_file
+from ...utils.file_utils import cleanup_temp_files, create_temp_file, get_file_opener
 from ..processors.collapsed import CollapsedFASTAProcessor
 
 logger = logging.getLogger(__name__)
@@ -146,7 +146,29 @@ class STARAligner:
             Path to prepared FASTQ file
         """
         if format == "fastq":
-            return input_file
+            if self.max_reads is None:
+                return input_file
+
+            temp_fastq = create_temp_file(suffix=".fastq")
+            self.temp_files.append(temp_fastq)
+            opener = get_file_opener(input_file)
+            written = 0
+            with opener(input_file, "rt") as fin, open(temp_fastq, "w") as fout:
+                while written < self.max_reads:
+                    header = fin.readline()
+                    if not header:
+                        break
+                    seq = fin.readline()
+                    plus = fin.readline()
+                    qual = fin.readline()
+                    if not qual:
+                        break
+                    fout.write(header)
+                    fout.write(seq)
+                    fout.write(plus)
+                    fout.write(qual)
+                    written += 1
+            return temp_fastq
 
         elif format == "collapsed":
             # Convert collapsed FASTA to FASTQ
@@ -159,25 +181,42 @@ class STARAligner:
             return temp_fastq
 
         elif format == "fasta":
-            # Convert FASTA to FASTQ with dummy quality scores
+            # Stream multi-line (and optionally compressed) FASTA to FASTQ
             temp_fastq = create_temp_file(suffix=".fastq")
             self.temp_files.append(temp_fastq)
+            opener = get_file_opener(input_file)
 
-            with open(input_file, "r") as fin, open(temp_fastq, "w") as fout:
-                lines = fin.readlines()
-                for i in range(0, len(lines), 2):
-                    if i + 1 < len(lines):
-                        header = lines[i].strip()
-                        sequence = lines[i + 1].strip()
+            def _flush(fout, header: Optional[str], seq_parts: List[str]) -> bool:
+                if header is None or not seq_parts:
+                    return False
+                sequence = "".join(seq_parts)
+                fastq_header = header.replace(">", "@", 1)
+                fout.write(f"{fastq_header}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+                return True
 
-                        # Convert to FASTQ format
-                        fastq_header = header.replace(">", "@", 1)
-                        quality = "I" * len(sequence)  # High quality scores
-
-                        fout.write(f"{fastq_header}\n")
-                        fout.write(f"{sequence}\n")
-                        fout.write("+\n")
-                        fout.write(f"{quality}\n")
+            written = 0
+            cur_header: Optional[str] = None
+            cur_seq: List[str] = []
+            with opener(input_file, "rt") as fin, open(temp_fastq, "w") as fout:
+                for raw_line in fin:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith(">"):
+                        if _flush(fout, cur_header, cur_seq):
+                            written += 1
+                            if self.max_reads is not None and written >= self.max_reads:
+                                cur_header = None
+                                cur_seq = []
+                                break
+                        cur_header = line
+                        cur_seq = []
+                    else:
+                        cur_seq.append(line)
+                if cur_header is not None and (
+                    self.max_reads is None or written < self.max_reads
+                ):
+                    _flush(fout, cur_header, cur_seq)
 
             return temp_fastq
 
@@ -301,7 +340,7 @@ class STARAligner:
                     elif "Number of reads mapped to multiple loci" in line:
                         stats["multimapping"] = int(line.split("\t")[-1])
                     elif "Number of reads unmapped" in line:
-                        stats["unmapped"] = int(line.split("\t")[-1])
+                        stats["unmapped"] += int(line.split("\t")[-1])
 
         except Exception as e:
             logger.warning(f"Error parsing STAR log: {e}")

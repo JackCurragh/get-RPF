@@ -134,10 +134,6 @@ def parse_collapsed_fasta(
         partial_line = ""
 
         for line in f:
-            # Check if we've hit the max entries
-            if max_reads is not None and entries_processed >= max_reads:
-                break
-
             # Handle any partial line from previous iteration
             if partial_line:
                 line = partial_line + line
@@ -152,11 +148,14 @@ def parse_collapsed_fasta(
                 if current_header is not None:
                     seq = "".join(current_seq)
                     sequences[current_header] = seq
+                    entries_processed += 1
+                    if max_reads is not None and entries_processed >= max_reads:
+                        current_header = None
+                        break
 
                 # Start new sequence
                 current_header = line[1:]  # Remove '>'
                 current_seq = []
-                entries_processed += 1
 
                 # Extract count
                 count = parser.extract_count(current_header)

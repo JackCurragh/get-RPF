@@ -109,6 +109,39 @@ def test_independent_junction_calls_can_support_an_automatic_layout():
     assert result.sequence == INSERT
 
 
+def test_interval_junction_calls_carry_only_confirmed_technical_bases():
+    protocol = parse_protocol(spec(prefix=2, suffix=5))
+    read = "AC" + INSERT + "GATCA" + ADAPTER
+    inferred = SimpleNamespace(
+        q2=SimpleNamespace(
+            status=Status.INTERVAL, value=SimpleNamespace(technical_length=2)
+        ),
+        q3=SimpleNamespace(
+            status=Status.AMBIGUOUS, value=SimpleNamespace(technical_length=5)
+        ),
+    )
+    selection = ProtocolLibrary((protocol,)).assess([read] * 5, inferred=inferred)
+    result = selection.prepare(read, "I" * len(read))
+    assert result.sequence == INSERT + "GATCA"
+    assert (result.cut_5p, result.cut_3p) == (2, len(ADAPTER))
+    assert selection.to_dict()["endpoint_support"][protocol.identifier] == {
+        "5p": True,
+        "3p": False,
+    }
+    evidence = selection.to_dict()["candidates"][0]["endpoint_evidence"]
+    assert "Q2_confirmed_technical_length:2" in evidence["5p"]
+    assert "no_independent_junction_or_constant_edge_evidence" in evidence["3p"]
+
+    supported = SimpleNamespace(
+        q2=inferred.q2,
+        q3=SimpleNamespace(
+            status=Status.INTERVAL, value=SimpleNamespace(technical_length=5)
+        ),
+    )
+    result = prepared(protocol, read, supported)
+    assert result.sequence == INSERT
+
+
 def test_incompatible_junction_evidence_declines_layout():
     protocol = parse_protocol(spec(prefix=5))
     inferred = SimpleNamespace(
@@ -314,6 +347,25 @@ def test_bundled_verified_layouts_and_mcglincy_barcode_accounting():
         result = prepared(mcglincy, "AC" + INSERT + "GATCA" + adapter)
         assert result.sequence == INSERT
     assert len(mcglincy.regions[-1].sequences) == 8
+
+
+def test_automatic_mcglincy_interval_cuts_prefix_but_retains_uncertain_suffix():
+    protocol = next(
+        p for p in load_protocols().protocols if p.identifier == "mcglincy_ingolia_2017"
+    )
+    read = "AC" + INSERT + "GATCA" + protocol.regions[-1].sequences[0]
+    inferred = SimpleNamespace(
+        q2=SimpleNamespace(
+            status=Status.INTERVAL, value=SimpleNamespace(technical_length=2)
+        ),
+        q3=SimpleNamespace(status=Status.UNDERPOWERED, value=None),
+    )
+    selection = ProtocolLibrary((protocol,)).assess([read] * 300, inferred=inferred)
+    result = selection.prepare(read, "I" * len(read))
+    assert selection.to_dict()["selected"] == ["mcglincy_ingolia_2017"]
+    assert result.sequence == INSERT + "GATCA"
+    assert result.cut_5p == 2
+    assert result.endpoint_3p == "unresolved"
 
 
 def test_published_degenerate_prefix_requires_independent_adapter_and_tail():

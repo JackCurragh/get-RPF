@@ -168,6 +168,7 @@ class LengthRule:
     trim_5p: int = 0
     trim_3p: int = 0
     source: str = "retain"
+    decision: str = "not_needed"
     support: int = 0
     distinct_sequences: int = 0
     modal_fraction: float = 0.0
@@ -184,6 +185,7 @@ class LengthRule:
             },
             "additional_trim": {"5p": self.trim_5p, "3p": self.trim_3p},
             "source": self.source,
+            "decision": self.decision,
             "supporting_alignments": self.support,
             "distinct_sequences": self.distinct_sequences,
             "modal_fraction": round(self.modal_fraction, 4),
@@ -209,7 +211,12 @@ class TrimPlan:
             return prepared
         key = preparation_group(len(read), prepared)
         rule = self.rules.setdefault(
-            key, LengthRule(*key, source="retain" if any(key[1:3]) else "supported")
+            key,
+            LengthRule(
+                *key,
+                source="retain" if any(key[1:3]) else "supported",
+                decision="unseen_length_retained" if any(key[1:3]) else "not_needed",
+            ),
         )
         if rule.source != "alignment":
             self.applied_cuts.setdefault(len(read), Counter())[
@@ -274,7 +281,12 @@ def build_trim_plan(
         probe = ProbeRead(len(sequence), sequence, prepared)
         key = probe.group
         plan.rules.setdefault(
-            key, LengthRule(*key, source="retain" if any(key[1:3]) else "supported")
+            key,
+            LengthRule(
+                *key,
+                source="retain" if any(key[1:3]) else "supported",
+                decision="pending_alignment" if any(key[1:3]) else "not_needed",
+            ),
         )
         if any(key[1:3]):
             bins[key].append(probe)
@@ -285,6 +297,9 @@ def build_trim_plan(
         plan.diagnostic["status"] = (
             "disabled" if not enabled else "reference_unavailable"
         )
+        for rule in plan.rules.values():
+            if rule.decision == "pending_alignment":
+                rule.decision = str(plan.diagnostic["status"])
         return plan
     rng = random.Random(1729)
     for bucket in bins.values():
@@ -318,6 +333,9 @@ def build_trim_plan(
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             detail = str(error.stderr).strip()[-500:]
         plan.diagnostic.update(status="unavailable", error=detail)
+        for rule in plan.rules.values():
+            if rule.decision == "pending_alignment":
+                rule.decision = "unavailable"
         return plan
     distinct: Dict[Group, set[str]] = defaultdict(set)
     seen: set[int] = set()
@@ -331,27 +349,61 @@ def build_trim_plan(
         rule = plan.rules[key]
         rule.histogram[pair] += 1
         distinct[key].add(probe.original_sequence)
-    applied = 0
+    applied = zero_supported = conflicting = underpowered = invalid = 0
     for key, rule in plan.rules.items():
         rule.support = sum(rule.histogram.values())
         rule.distinct_sequences = len(distinct[key])
         if not rule.support:
+            if any(key[1:3]):
+                rule.decision = "insufficient_alignments"
+                underpowered += 1
             continue
         pair = min(
             rule.histogram, key=lambda p: (-rule.histogram[p], sum(p), p[0], p[1])
         )
         rule.candidate = pair
         rule.modal_fraction = rule.histogram[pair] / rule.support
-        if (
-            rule.support >= config.alignment_length_min_support
-            and rule.modal_fraction >= config.alignment_length_mode_fraction
-        ):
+        if rule.support < config.alignment_length_min_support:
+            rule.decision = "insufficient_alignments"
+            underpowered += 1
+        elif rule.modal_fraction < config.alignment_length_mode_fraction:
+            rule.decision = "conflicting_clip_lengths"
+            conflicting += 1
+        elif pair == (0, 0):
+            rule.decision = "zero_clip_supported"
+            rule.source = "alignment_zero"
+            zero_supported += 1
+        elif sum(pair) >= key[0] - key[3] - key[4]:
+            rule.decision = "rejected_nonpositive_insert"
+            invalid += 1
+        else:
             rule.trim_5p, rule.trim_3p = pair
             rule.source = "alignment"
+            rule.decision = "positive_cut_applied"
             applied += 1
     plan.diagnostic.update(
-        status="applied" if applied else "underpowered",
+        status=(
+            "applied"
+            if applied
+            else (
+                "zero_clip_supported"
+                if zero_supported
+                else (
+                    "conflicting_clip_lengths"
+                    if conflicting
+                    else (
+                        "rejected_nonpositive_insert"
+                        if invalid
+                        else "insufficient_alignments"
+                    )
+                )
+            )
+        ),
         usable_alignments=len(seen),
         applied_rules=applied,
+        zero_clip_rules=zero_supported,
+        conflicting_rules=conflicting,
+        insufficient_alignment_rules=underpowered,
+        rejected_nonpositive_insert_rules=invalid,
     )
     return plan

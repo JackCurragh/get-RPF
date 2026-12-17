@@ -117,6 +117,45 @@ def test_zero_and_one_base_clips_are_real_rules():
     assert plan.rules[(40, True, True, 0, 0)].trim_3p == 0
 
 
+def test_supported_zero_clips_are_reported_without_an_applied_rule():
+    read = "ACGT" * 10
+    plan = build_trim_plan(
+        [read] * 200,
+        untouched,
+        InferenceConfig(),
+        Path("ref"),
+        runner=lambda probes, *_: [Clip(i, 0, 0) for i in range(len(probes))],
+    )
+    assert plan.prepare(read, "I" * len(read)).sequence == read
+    assert plan.diagnostic["status"] == "zero_clip_supported"
+    assert plan.diagnostic["applied_rules"] == 0
+    assert plan.rules[(40, True, True, 0, 0)].decision == "zero_clip_supported"
+
+
+def test_conflicting_clip_lengths_are_distinct_from_insufficient_alignments():
+    read = "ACGT" * 10
+    conflict = build_trim_plan(
+        [read] * 200,
+        untouched,
+        InferenceConfig(),
+        Path("ref"),
+        runner=lambda probes, *_: [
+            Clip(i, 2 if i % 2 else 3, 0) for i in range(len(probes))
+        ],
+    )
+    assert conflict.diagnostic["status"] == "conflicting_clip_lengths"
+    assert conflict.rules[(40, True, True, 0, 0)].decision == "conflicting_clip_lengths"
+    sparse = build_trim_plan(
+        [read] * 10,
+        untouched,
+        InferenceConfig(),
+        Path("ref"),
+        runner=lambda probes, *_: [Clip(i, 2, 0) for i in range(len(probes))],
+    )
+    assert sparse.diagnostic["status"] == "insufficient_alignments"
+    assert sparse.rules[(40, True, True, 0, 0)].decision == "insufficient_alignments"
+
+
 def test_sampling_is_bounded_stratified_and_deterministic():
     reads = ["C" * 35] * 1000 + ["G" * 40] * 100
     samples = []
@@ -167,6 +206,8 @@ def test_invalid_residual_correction_does_not_delete_the_read():
         runner=lambda probes, *_: [Clip(i, 20, 20) for i in range(len(probes))],
     )
     assert plan.prepare(read, "I" * 30).sequence == read
+    assert plan.diagnostic["status"] == "rejected_nonpositive_insert"
+    assert plan.diagnostic["applied_rules"] == 0
 
 
 def test_residual_rules_do_not_mix_different_already_applied_cuts():

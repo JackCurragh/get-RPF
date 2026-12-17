@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 
 from ..processors.collapsed import TwoStageCollapser
-from .anchors import locate
+from .anchors import Adapter, AnchorCall, locate
 from .assemble import (
     StructureInference,
     build_preparation_architecture,
@@ -115,6 +115,7 @@ def infer_and_extract(
         "retry": None,
     }
     diagnostic_sequences = sequences
+    diagnostic_headers = headers
     if _pending_decision(result) and architecture_path is None:
         retry_seed = 1729
         retry_headers, retry_reads = reservoir_fastq_sample(
@@ -131,6 +132,21 @@ def infer_and_extract(
             )
             result = _merge_retry(result, retry, config)
             diagnostic_sequences = retry_reads
+            diagnostic_headers = retry_headers
+    downstream_result = result
+    tandem: Optional[Dict[str, Any]] = None
+    supplied_adapter = (trim_recipe or {}).get("adapter")
+    if (
+        prepare_for_alignment
+        and supplied_adapter
+        and str(supplied_adapter).lower() != "passed"
+    ):
+        supplied = str(supplied_adapter).upper().replace("U", "T")
+        refined = _tandem_inference(
+            diagnostic_sequences, diagnostic_headers, result, supplied, config
+        )
+        if refined is not None:
+            result, tandem = refined
     if (
         not prepare_for_alignment
         and star_index is not None
@@ -152,6 +168,8 @@ def infer_and_extract(
         if max_reads is not None:
             raise ValueError("alignment preparation requires a complete FASTQ parse")
         recipe_decisions: Dict[str, Any] = {}
+        if tandem is not None:
+            recipe_decisions["tandem"] = tandem
         adapter_override = None
         recipe_adapter = (trim_recipe or {}).get("adapter")
         if recipe_adapter and str(recipe_adapter).lower() != "passed":
@@ -229,6 +247,11 @@ def infer_and_extract(
         prep_architecture = build_preparation_architecture(
             result, config, adapter_override
         )
+        global_q2_cap = (
+            getattr(result.q2.value, "technical_length", None)
+            if result.q2.status in (Status.RESOLVED, Status.INTERVAL)
+            else None
+        )
         for field, answer in (
             ("5p_barcode_length", result.q2),
             ("3p_barcode_length", result.q3),
@@ -236,7 +259,7 @@ def infer_and_extract(
             requested = (trim_recipe or {}).get(field)
             supported = getattr(answer.value, "technical_length", None)
             if requested is not None:
-                verified = (
+                verified = answer.status in (Status.RESOLVED, Status.INTERVAL) and (
                     supported == 0
                     if requested == 0
                     else supported is not None and requested <= supported
@@ -244,6 +267,15 @@ def infer_and_extract(
                 recipe_decisions[field] = {
                     "requested": requested,
                     "supported_length": supported,
+                    "applied_length_cap": (
+                        min(requested, supported)
+                        if verified and supported is not None
+                        else (
+                            supported
+                            if answer.status in (Status.RESOLVED, Status.INTERVAL)
+                            else None
+                        )
+                    ),
                     "status": "verified" if verified else "declined",
                     "reason": (
                         None
@@ -277,14 +309,30 @@ def infer_and_extract(
         for read in diagnostic_sequences:
             by_length.setdefault(len(read), []).append(read)
         length_preparers: Dict[int, Callable[[str, str], Prepared]] = {}
+        length_q2_caps: Dict[int, int] = {}
         if len(by_length) > 1 and result.observation.input_state != "trimmed":
             for length, reads in by_length.items():
                 if len(reads) < config.alignment_length_min_support:
                     continue
-                local = infer_structure(reads, config=config, catalogue=catalogue)
+                local = infer_structure(
+                    reads,
+                    config=config,
+                    catalogue=(
+                        (Adapter("supplied_tandem_linker", supplied),)
+                        if tandem is not None
+                        else catalogue
+                    ),
+                )
                 local_architecture = build_preparation_architecture(
                     local, config, adapter_override
                 )
+                local_q2_cap = (
+                    getattr(local.q2.value, "technical_length", None)
+                    if local.q2.status in (Status.RESOLVED, Status.INTERVAL)
+                    else None
+                )
+                if local_q2_cap is not None:
+                    length_q2_caps[length] = local_q2_cap
                 for field, answer in (
                     ("5p_barcode_length", local.q2),
                     ("3p_barcode_length", local.q3),
@@ -293,18 +341,43 @@ def infer_and_extract(
                     if requested is None:
                         continue
                     supported = getattr(answer.value, "technical_length", None)
-                    verified = supported is not None and requested <= supported
+                    verified = (
+                        answer.status in (Status.RESOLVED, Status.INTERVAL)
+                        and supported is not None
+                        and requested <= supported
+                        and (
+                            field != "5p_barcode_length"
+                            or global_q2_cap is None
+                            or requested <= global_q2_cap
+                        )
+                    )
                     recipe_decisions.setdefault(field, {}).setdefault(
                         "per_input_length", {}
                     )[str(length)] = {
                         "supported_length": supported,
                         "status": "verified" if verified else "declined",
                         "requested": requested,
+                        "applied_length_cap": (
+                            min(supported, global_q2_cap)
+                            if field == "5p_barcode_length"
+                            and answer.status in (Status.RESOLVED, Status.INTERVAL)
+                            and supported is not None
+                            and global_q2_cap is not None
+                            else (
+                                supported
+                                if answer.status in (Status.RESOLVED, Status.INTERVAL)
+                                else None
+                            )
+                        ),
                     }
                     if verified and requested:
                         local_architecture = _limit_recipe_span(
                             local_architecture, answer.question, requested
                         )
+                if global_q2_cap is not None:
+                    local_architecture = _limit_recipe_span(
+                        local_architecture, "Q2", global_q2_cap
+                    )
                 length_preparers[length] = _preparer(
                     local,
                     local_architecture,
@@ -319,7 +392,47 @@ def infer_and_extract(
                     or pretrimmed,
                 )
 
+        fallback_prepare: Optional[Callable[[str, str], Prepared]] = None
+        if tandem is not None:
+            fallback_architecture = build_preparation_architecture(
+                downstream_result, config
+            )
+            fallback_prepare = _preparer(
+                downstream_result,
+                fallback_architecture,
+                config,
+                pretrimmed,
+                downstream_result.q2.status in (Status.RESOLVED, Status.INTERVAL)
+                and downstream_result.q2.value is not None,
+                downstream_result.q3.status in (Status.RESOLVED, Status.INTERVAL)
+                and downstream_result.q3.value is not None,
+            )
+
         def protocol_prepare(read: str, quality: str) -> Prepared:
+            if tandem is not None:
+                linker_hit = locate(read, supplied, config)
+                downstream_hit = locate(read, str(tandem["downstream_adapter"]), config)
+                competing_upstream = (
+                    linker_hit is not None
+                    and isinstance(downstream_result.q1.value, AnchorCall)
+                    and any(
+                        (hit := locate(read, candidate.adapter.sequence, config))
+                        is not None
+                        and hit.start < linker_hit.start
+                        for candidate in downstream_result.q1.value.candidates
+                        if candidate.adapter.sequence != supplied
+                    )
+                )
+                if (
+                    linker_hit is None
+                    or (
+                        downstream_hit is not None
+                        and linker_hit.start + len(supplied) != downstream_hit.start
+                    )
+                    or competing_upstream
+                ):
+                    assert fallback_prepare is not None
+                    return fallback_prepare(read, quality)
             matched = selection.prepare(read, quality)
             if matched is not None:
                 # A verified recipe can deliberately retain part of a known
@@ -327,6 +440,15 @@ def infer_and_extract(
                 start, end = matched.cut_5p, len(read) - matched.cut_3p
                 requested5 = (trim_recipe or {}).get("5p_barcode_length")
                 requested3 = (trim_recipe or {}).get("3p_barcode_length")
+                cap = global_q2_cap
+                if len(read) in length_q2_caps:
+                    cap = (
+                        min(cap, length_q2_caps[len(read)])
+                        if cap is not None
+                        else length_q2_caps[len(read)]
+                    )
+                if cap is not None:
+                    start = min(start, cap)
                 if (
                     requested5
                     and recipe_decisions.get("5p_barcode_length", {}).get("status")
@@ -347,6 +469,11 @@ def infer_and_extract(
                     quality=quality[start:end],
                     cut_5p=start,
                     cut_3p=len(read) - end,
+                    endpoint_5p=(
+                        matched.endpoint_5p
+                        if start == matched.cut_5p
+                        else "supported_block"
+                    ),
                 )
             if len(by_length) > 1 and result.observation.input_state != "trimmed":
                 if len(read) in length_preparers:
@@ -381,6 +508,18 @@ def infer_and_extract(
             prepare=plan.prepare,
         )
         summary = preparation
+        if "5p_barcode_length" in recipe_decisions:
+            recipe_decisions["5p_barcode_length"][
+                "actual_applied_lengths_by_input_length"
+            ] = {
+                str(length): {
+                    str(cut): sum(
+                        count for (five, _), count in cuts.items() if five == cut
+                    )
+                    for cut in sorted({five for five, _ in cuts})
+                }
+                for length, cuts in sorted(plan.applied_cuts.items())
+            }
         target = prefix.with_name(f"{prefix.name}.collapsed.fa")
         if (
             not audit
@@ -427,6 +566,90 @@ def infer_and_extract(
     report["sampling"] = sampling
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     return StructureExtraction(result, summary, report_path, reads_path)
+
+
+def _tandem_inference(
+    reads: Sequence[str],
+    headers: Sequence[str],
+    initial: StructureInference,
+    linker: str,
+    config: InferenceConfig,
+) -> Optional[tuple[StructureInference, Dict[str, Any]]]:
+    """Re-anchor Q3 only after same-read linker/downstream pairs are observed."""
+    call = initial.q1.value
+    if not isinstance(call, AnchorCall) or call.adapter.sequence == linker:
+        return None
+    pair_reads = reads[: min(len(reads), config.denovo_sample)]
+    linker_hits = [locate(read, linker, config) for read in pair_reads]
+    located = sum(hit is not None for hit in linker_hits)
+    if not pair_reads or located / len(pair_reads) < config.min_anchor_support:
+        return None
+    candidates = call.candidates or (call,)
+    candidate_starts = [
+        (
+            candidate,
+            [
+                (
+                    hit.start
+                    if (hit := locate(read, candidate.adapter.sequence, config))
+                    else None
+                )
+                for read in pair_reads
+            ],
+        )
+        for candidate in candidates
+        if candidate.adapter.sequence != linker
+    ]
+    paired = []
+    for candidate, starts in candidate_starts:
+        count = sum(
+            hit is not None
+            and start is not None
+            and hit.start + len(linker) == start
+            and not any(
+                other_starts[index] is not None and other_starts[index] < hit.start
+                for other, other_starts in candidate_starts
+                if other is not candidate
+            )
+            for index, (hit, start) in enumerate(zip(linker_hits, starts))
+        )
+        if (
+            count / len(pair_reads) >= config.min_anchor_support
+            and count / located >= config.fixed_base_fraction
+        ):
+            paired.append((count, len(candidate.adapter.sequence), candidate))
+    if not paired:
+        return None
+    best_pair = max(paired, key=lambda item: item[:2])
+    downstream = best_pair[2]
+    refined = infer_structure(
+        reads,
+        headers,
+        config,
+        catalogue=(Adapter("supplied_tandem_linker", linker),),
+    )
+    refined_call = refined.q1.value
+    if (
+        not isinstance(refined_call, AnchorCall)
+        or refined.q1.status not in (Status.RESOLVED, Status.INTERVAL)
+        or refined_call.adapter.sequence != linker
+        or refined_call.support < config.min_anchor_support
+    ):
+        return None
+    return refined, {
+        "status": "verified",
+        "linker": linker,
+        "downstream_adapter": downstream.adapter.sequence,
+        "paired_reads": best_pair[0],
+        "sample_reads": len(pair_reads),
+        "sample_method": "bounded_source_sample",
+        "q3_anchor": "linker_start",
+        "q3_supported_technical_length": (
+            getattr(refined.q3.value, "technical_length", None)
+            if refined.q3.status in (Status.RESOLVED, Status.INTERVAL)
+            else None
+        ),
+    }
 
 
 def _preparer(

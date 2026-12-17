@@ -215,7 +215,9 @@ class ProtocolSelection:
             for start, end, certain5, certain3 in protocol.intervals(
                 read, self.config, allow_partial=self.explicit
             ):
-                uncertain_3p |= bool(protocol.source.get("uncertain_3p"))
+                uncertain_3p |= (
+                    bool(protocol.source.get("uncertain_3p")) and not supported[1]
+                )
                 # An adapter identifies its own start, not the length of an
                 # adjacent unobserved random block. Preserve those bases until
                 # an independent junction call or explicit layout supports it.
@@ -266,6 +268,10 @@ class ProtocolSelection:
         return {
             "selected": [p.identifier for p in self.protocols],
             "explicit": self.explicit,
+            "endpoint_support": {
+                identifier: {"5p": ends[0], "3p": ends[1]}
+                for identifier, ends in sorted((self.endpoint_support or {}).items())
+            },
             "candidates": self.evidence,
         }
 
@@ -363,6 +369,10 @@ class ProtocolLibrary:
             hit_count = long_hit_count = 0
             corroborated = True
             supported_ends = [protocol.explicit, protocol.explicit]
+            endpoint_evidence: Dict[str, List[str]] = {"5p": [], "3p": []}
+            if protocol.explicit:
+                endpoint_evidence["5p"].append("explicit_supplied_architecture")
+                endpoint_evidence["3p"].append("explicit_supplied_architecture")
             at = protocol.insert_at
             before = protocol.regions[:at]
             after = protocol.regions[at + 1 :]
@@ -371,9 +381,12 @@ class ProtocolLibrary:
             )
             # Locating a constant adapter directly establishes its boundary
             # when no unobserved blocks intervene on the insert-facing side.
-            supported_ends[1] |= anchor < len(after) and all(
+            direct_adapter = anchor < len(after) and all(
                 region.high == 0 for region in after[:anchor]
             )
+            supported_ends[1] |= direct_adapter
+            if direct_adapter:
+                endpoint_evidence["3p"].append("adapter_at_insert_edge")
             prefix_information = sum(
                 max(
                     (
@@ -386,13 +399,14 @@ class ProtocolLibrary:
             )
             if prefix_information >= config.min_partial_overlap:
                 supported_ends[0] = True
+                endpoint_evidence["5p"].append("observable_constant_prefix")
             if inferred is not None and not protocol.explicit:
                 for end_index, (regions, answer) in enumerate(
                     ((before, inferred.q2), (after[:anchor], inferred.q3))
                 ):
                     technical = getattr(answer.value, "technical_length", None)
                     if (
-                        answer.status is Status.RESOLVED
+                        answer.status in (Status.RESOLVED, Status.INTERVAL)
                         and technical is not None
                         and not any(r.kind == "tail" for r in regions)
                     ):
@@ -402,8 +416,19 @@ class ProtocolLibrary:
                             <= sum(r.high for r in regions)
                         ):
                             corroborated = False
+                            endpoint_evidence["5p" if end_index == 0 else "3p"].append(
+                                f"Q{2 + end_index}_technical_length_conflicts:{technical}"
+                            )
                         else:
                             supported_ends[end_index] = True
+                            endpoint_evidence["5p" if end_index == 0 else "3p"].append(
+                                f"Q{2 + end_index}_confirmed_technical_length:{technical}"
+                            )
+            for end_index, end_name in enumerate(("5p", "3p")):
+                if not supported_ends[end_index]:
+                    endpoint_evidence[end_name].append(
+                        "no_independent_junction_or_constant_edge_evidence"
+                    )
             for read in sample:
                 matches = protocol.intervals(read, config)
                 hit_count += bool(matches)
@@ -442,6 +467,11 @@ class ProtocolLibrary:
                     "matched_reads": hit_count,
                     "sample_reads": len(sample),
                     "selected": accepted,
+                    "supported_ends": {
+                        "5p": supported_ends[0],
+                        "3p": supported_ends[1],
+                    },
+                    "endpoint_evidence": endpoint_evidence,
                     "reason": (
                         "explicit supplied architecture"
                         if protocol.explicit

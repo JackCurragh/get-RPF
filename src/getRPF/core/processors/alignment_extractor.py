@@ -46,6 +46,12 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
+_RC_TABLE = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+
+
+def _reverse_complement(seq: str) -> str:
+    return seq.translate(_RC_TABLE)[::-1]
+
 
 # =============================================================================
 # Data Structures (Local to this module)
@@ -701,21 +707,19 @@ class AlignmentBasedExtractor:
                 if not cigar:
                     continue
 
-                # 5' soft-clipping
-                if cigar[0][0] == 4:
-                    clip_5p[cigar[0][1]] += 1
-                    per_length_clips[read_length]["5p"].append(cigar[0][1])
+                # SAM/BAM CIGAR is in forward-reference orientation, so 5' and
+                # 3' soft-clips swap on reverse-strand alignments.
+                left_clip = cigar[0][1] if cigar[0][0] == 4 else 0
+                right_clip = cigar[-1][1] if cigar[-1][0] == 4 else 0
+                if read.is_reverse:
+                    c5, c3 = right_clip, left_clip
                 else:
-                    clip_5p[0] += 1
-                    per_length_clips[read_length]["5p"].append(0)
+                    c5, c3 = left_clip, right_clip
 
-                # 3' soft-clipping
-                if cigar[-1][0] == 4:
-                    clip_3p[cigar[-1][1]] += 1
-                    per_length_clips[read_length]["3p"].append(cigar[-1][1])
-                else:
-                    clip_3p[0] += 1
-                    per_length_clips[read_length]["3p"].append(0)
+                clip_5p[c5] += 1
+                per_length_clips[read_length]["5p"].append(c5)
+                clip_3p[c3] += 1
+                per_length_clips[read_length]["3p"].append(c3)
 
         # Per-length consensus
         per_length_dict = {}
@@ -823,17 +827,24 @@ class AlignmentBasedExtractor:
                 )  # M, =, X
                 rpf_lengths[aligned_len] += 1
 
+                # SAM/BAM CIGAR and SEQ are in forward-reference orientation;
+                # convert minus-strand alignments back to 5'->3' read orientation.
+                left_clip = cigar[0][1] if cigar[0][0] == 4 else 0
+                right_clip = cigar[-1][1] if cigar[-1][0] == 4 else 0
+                if read.is_reverse:
+                    read_seq = _reverse_complement(seq)
+                    clip_5_len, clip_3_len = right_clip, left_clip
+                else:
+                    read_seq = seq
+                    clip_5_len, clip_3_len = left_clip, right_clip
+
                 # 5' soft-clip: aligned from 5' end (position 0 = first base of read)
-                if cigar[0][0] == 4:
-                    clip_len = cigar[0][1]
-                    clip_seq = seq[:clip_len]
-                    clips_5p_by_length[clip_len].append(clip_seq)
+                if clip_5_len > 0:
+                    clips_5p_by_length[clip_5_len].append(read_seq[:clip_5_len])
 
                 # 3' soft-clip: collect ALL clips (will align from 3' end)
-                if cigar[-1][0] == 4:
-                    clip_len = cigar[-1][1]
-                    clip_seq = seq[-clip_len:]
-                    clips_3p_all.append(clip_seq)
+                if clip_3_len > 0:
+                    clips_3p_all.append(read_seq[-clip_3_len:])
 
         # Compute coverage threshold proportional to aligned reads
         total_aligned = sum(rpf_lengths.values())

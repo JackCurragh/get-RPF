@@ -352,13 +352,18 @@ class STARAligner:
                     # Get read length
                     read_length = read.query_length
 
-                    # Parse CIGAR for soft clips
+                    # Parse CIGAR for soft clips (SAM/BAM CIGAR is in forward-reference
+                    # orientation, so 5' and 3' ends swap on reverse-strand alignments)
                     cigar = read.cigartuples
                     if cigar:
-                        # 5' soft clip (start of read)
-                        clip_5 = cigar[0][1] if cigar[0][0] == 4 else 0  # 4 = soft clip
-                        # 3' soft clip (end of read)
-                        clip_3 = cigar[-1][1] if cigar[-1][0] == 4 else 0
+                        left_clip = (
+                            cigar[0][1] if cigar[0][0] == 4 else 0
+                        )  # 4 = soft clip
+                        right_clip = cigar[-1][1] if cigar[-1][0] == 4 else 0
+                        if read.is_reverse:
+                            clip_5, clip_3 = right_clip, left_clip
+                        else:
+                            clip_5, clip_3 = left_clip, right_clip
 
                         clip_5prime.append(clip_5)
                         clip_3prime.append(clip_3)

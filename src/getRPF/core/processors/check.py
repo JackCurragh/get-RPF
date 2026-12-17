@@ -6,7 +6,7 @@ and potential contaminants in high-throughput sequencing data.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from Bio import SeqIO
@@ -36,7 +36,7 @@ class CleanlinessResults:
 
     length_distribution: Dict[int, int]
     nucleotide_frequencies: Dict[str, List[float]]
-    quality_scores: Optional[Dict[int, List[float]]] = None
+    quality_scores: Optional[Dict[int, Tuple[float, float]]] = None
     gc_content: Optional[float] = None
     complexity_scores: Optional[Dict[str, float]] = None
     reads: List[str] = field(default_factory=list)
@@ -70,9 +70,12 @@ class CleanlinessResults:
             if self.quality_scores:
                 f.write("\n=== Quality Scores ===\n")
                 f.write("Position\tMean\tStd\n")
-                for pos, scores in sorted(self.quality_scores.items()):
-                    mean = np.mean(scores)
-                    std = np.std(scores)
+                for pos, stats in sorted(self.quality_scores.items()):
+                    if isinstance(stats, tuple) and len(stats) == 2:
+                        mean, std = stats
+                    else:
+                        mean = float(np.mean(stats))
+                        std = float(np.std(stats))
                     f.write(f"{pos}\t{mean:.2f}\t{std:.2f}\n")
 
             # Write GC content if available
@@ -125,7 +128,10 @@ class CleanlinessChecker:
         # Initialize counters
         length_dist: Dict[int, int] = {}
         nuc_freqs: Dict[str, List[float]] = {nt: [] for nt in "ACGT"}
-        quality_scores: Optional[Dict[int, List[float]]] = (
+        pos_coverage: List[int] = []
+        # Online per-position (count, sum, sum_sq) in O(L) memory instead of
+        # storing every Phred score of every read in RAM.
+        quality_accum: Optional[Dict[int, List[float]]] = (
             {} if self.format == "fastq" else None
         )
         gc_count = 0
@@ -147,12 +153,14 @@ class CleanlinessChecker:
                 length_dist[length] = length_dist.get(length, 0) + count
 
                 # Update nucleotide frequencies
-                while max(len(nuc_freqs[nt]) for nt in "ACGT") < length:
+                while len(pos_coverage) < length:
+                    pos_coverage.append(0)
                     for nt in "ACGT":
                         nuc_freqs[nt].append(0)
 
                 seq_upper = seq.upper()
                 for pos, nt in enumerate(seq_upper):
+                    pos_coverage[pos] += count
                     if nt in nuc_freqs:
                         nuc_freqs[nt][pos] += count
                         if nt in "GC":
@@ -180,11 +188,13 @@ class CleanlinessChecker:
                     length_dist[length] = length_dist.get(length, 0) + 1
 
                     seq_str = str(record.seq).upper()
-                    while max(len(nuc_freqs[nt]) for nt in "ACGT") < length:
+                    while len(pos_coverage) < length:
+                        pos_coverage.append(0)
                         for nt in "ACGT":
                             nuc_freqs[nt].append(0)
 
                     for pos, nt in enumerate(seq_str):
+                        pos_coverage[pos] += 1
                         if nt in nuc_freqs:
                             nuc_freqs[nt][pos] += 1
                             if nt in "GC":
@@ -194,23 +204,41 @@ class CleanlinessChecker:
                     if len(reads_sample) < MAX_SIGNAL_READS:
                         reads_sample.append(seq_str)
 
-                    if quality_scores is not None and hasattr(
+                    if quality_accum is not None and hasattr(
                         record, "letter_annotations"
                     ):
                         phred_scores = record.letter_annotations.get(
                             "phred_quality", []
                         )
                         for pos, score in enumerate(phred_scores):
-                            if pos not in quality_scores:
-                                quality_scores[pos] = []
-                            quality_scores[pos].append(score)
+                            acc = quality_accum.get(pos)
+                            if acc is None:
+                                quality_accum[pos] = [
+                                    1.0,
+                                    float(score),
+                                    float(score * score),
+                                ]
+                            else:
+                                acc[0] += 1.0
+                                acc[1] += score
+                                acc[2] += score * score
 
                     record_count += 1
 
-        # Normalize nucleotide frequencies
-        total_reads = sum(length_dist.values())
+        # Normalize nucleotide frequencies by per-position base coverage
         for nt in "ACGT":
-            nuc_freqs[nt] = [count / total_reads for count in nuc_freqs[nt]]
+            nuc_freqs[nt] = [
+                (count / cov if cov > 0 else 0.0)
+                for count, cov in zip(nuc_freqs[nt], pos_coverage)
+            ]
+
+        quality_scores: Optional[Dict[int, Tuple[float, float]]] = None
+        if quality_accum is not None:
+            quality_scores = {}
+            for pos, (cnt, total, total_sq) in quality_accum.items():
+                mean = total / cnt
+                var = max(0.0, total_sq / cnt - mean * mean)
+                quality_scores[pos] = (mean, float(np.sqrt(var)))
 
         # Calculate GC content
         gc_content = (gc_count / total_bases * 100) if total_bases > 0 else None

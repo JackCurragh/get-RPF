@@ -122,23 +122,24 @@ class AdapterDetector:
         seq_len = len(sequence)
         adapter_len = len(self.adapter)
 
-        # Check each possible position
+        # Check each possible position with incremental mismatch counting and early exit
         for pos in range(seq_len - self.min_overlap + 1):
-            # Check different match lengths
-            for length in range(self.min_overlap, min(adapter_len, seq_len - pos) + 1):
-                seq_part = sequence[pos : pos + length]
-                adapter_part = self.adapter[:length]
-
-                mismatches = self._count_mismatches(seq_part, adapter_part)
-
-                if mismatches <= self.max_mismatches:
+            max_len = min(adapter_len, seq_len - pos)
+            mismatches = 0
+            for offset in range(max_len):
+                if sequence[pos + offset] != self.adapter[offset]:
+                    mismatches += 1
+                    if mismatches > self.max_mismatches:
+                        break
+                length = offset + 1
+                if length >= self.min_overlap:
                     candidates.append(
                         (
                             length,
                             mismatches / length,
                             mismatches,
                             pos,
-                            seq_part,
+                            sequence[pos : pos + length],
                         )
                     )
 

@@ -92,11 +92,14 @@ class SketchBuilder:
         self, input_path: Path, format: str, count_pattern: Optional[str] = None
     ) -> Sketch:
         """Load reads (+ qualities, if available) and build a Sketch."""
-        reads, qualities = self._load(input_path, format, count_pattern)
-        return self.build_from_reads(reads, qualities)
+        reads, quality_profiles = self._load(input_path, format, count_pattern)
+        return self.build_from_reads(reads, quality_profiles=quality_profiles)
 
     def build_from_reads(
-        self, reads: List[str], qualities: Optional[List[List[int]]] = None
+        self,
+        reads: List[str],
+        qualities: Optional[List[List[int]]] = None,
+        quality_profiles: Optional[Tuple[List[float], List[float]]] = None,
     ) -> Sketch:
         if not reads:
             return Sketch(
@@ -121,7 +124,10 @@ class SketchBuilder:
             per_length_support[length] = len(length_reads)
             per_length[length] = process_reads(length_reads, compute_dinucleotide=False)
 
-        quality_5p, quality_3p = self._quality_profiles(reads, qualities)
+        if quality_profiles is not None:
+            quality_5p, quality_3p = quality_profiles
+        else:
+            quality_5p, quality_3p = self._quality_profiles(reads, qualities)
         terminal_kmers_3p = self._terminal_kmers(reads)
 
         return Sketch(
@@ -138,9 +144,8 @@ class SketchBuilder:
 
     def _load(
         self, input_path: Path, format: str, count_pattern: Optional[str]
-    ) -> Tuple[List[str], Optional[List[List[int]]]]:
+    ) -> Tuple[List[str], Optional[Tuple[List[float], List[float]]]]:
         reads: List[str] = []
-        qualities: Optional[List[List[int]]] = [] if format == "fastq" else None
 
         if format == "collapsed":
             if count_pattern is None:
@@ -158,14 +163,57 @@ class SketchBuilder:
             return reads, None
 
         opener = get_file_opener(input_path)
+        if format == "fastq":
+            # Stream 4-line FASTQ records and accumulate per-position 5'/3'
+            # quality sums on the fly without retaining 500k Phred lists in RAM.
+            sums_5p: List[float] = []
+            counts_5p: List[int] = []
+            sums_3p: List[float] = []
+            counts_3p: List[int] = []
+            with opener(str(input_path), "rt") as handle:
+                while len(reads) < self.max_reads:
+                    header = handle.readline()
+                    if not header:
+                        break
+                    seq = handle.readline().strip().upper()
+                    handle.readline()  # '+'
+                    qual = handle.readline().strip()
+                    if not seq:
+                        continue
+                    reads.append(seq)
+                    n = len(qual)
+                    if n > len(sums_5p):
+                        grow = n - len(sums_5p)
+                        sums_5p.extend([0.0] * grow)
+                        counts_5p.extend([0] * grow)
+                        sums_3p.extend([0.0] * grow)
+                        counts_3p.extend([0] * grow)
+                    for pos, ch in enumerate(qual):
+                        q = ord(ch) - 33
+                        sums_5p[pos] += q
+                        counts_5p[pos] += 1
+                        rpos = n - 1 - pos
+                        sums_3p[rpos] += q
+                        counts_3p[rpos] += 1
+
+            if not sums_5p:
+                return reads, ([], [])
+            quality_5p = [
+                sums_5p[i] / counts_5p[i] if counts_5p[i] else 0.0
+                for i in range(len(sums_5p))
+            ]
+            quality_3p = [
+                sums_3p[i] / counts_3p[i] if counts_3p[i] else 0.0
+                for i in range(len(sums_3p))
+            ]
+            return reads, (quality_5p, quality_3p)
+
         with opener(str(input_path), "rt") as handle:
             for record in SeqIO.parse(handle, format):
                 if len(reads) >= self.max_reads:
                     break
                 reads.append(str(record.seq).upper())
-                if qualities is not None:
-                    qualities.append(record.letter_annotations.get("phred_quality", []))
-        return reads, qualities
+        return reads, None
 
     def _quality_profiles(
         self, reads: List[str], qualities: Optional[List[List[int]]]

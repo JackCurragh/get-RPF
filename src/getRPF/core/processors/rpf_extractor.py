@@ -961,6 +961,10 @@ class RPFExtractor:
                                 reads.append("".join(current_seq))
                                 headers.append(current_header)
                                 count += 1
+                                if count >= sample_size:
+                                    current_seq = []
+                                    current_header = None
+                                    break
                             current_seq = []
                             current_header = line
                         else:
